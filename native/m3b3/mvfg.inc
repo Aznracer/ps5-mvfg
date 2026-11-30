@@ -30,7 +30,26 @@ struct fg_push
     uint32_t half_, hud_mask, stale; /* stale: bit 0 = no new motion (a menu), bit 1 = this frame starts a camera cut */
     uint32_t rw, rh, dw, dh;
     float sx, sy, near_z;
+    /* live tuning (mvfg.comp has the meaning of each) */
+    uint32_t flags; /* bits 0-1 dilate, bit 2 conflict_pick, bits 3-4 panel, bit 5 compass interpolated */
+    float occ_ratio, occ_min, still_du, conflict_thr, conflict_mix, edge_thr, edge_mix, occ_zwin, border;
 };
+static_assert(sizeof(fg_push) <= 128, "push constants: the driver allows 128 bytes");
+
+/* /data/ps5-fg-tune.txt: key=value lines, read live (when the file changes) by mvfg_poll; a missing key or a missing
+ * file = the defaults, which are the untuned values. */
+struct fg_tune
+{
+    uint32_t dilate;
+    float occ_ratio, occ_min, still_du, conflict_thr, conflict_mix, edge_thr, edge_mix;
+    float occ_zwin;
+    uint32_t conflict_pick, panel;
+    float border;
+    uint32_t compass, hole, soft, shade;
+};
+static const fg_tune FG_TUNE_DEFAULT = {1u, 0.45f, 3.5f, 4.5f, 40.0f, 0.0f, 0.5f, 0.0f, 0.05f, 0u, 0u, 0.0f, 1u, 0u, 0u, 0u};
+static fg_tune g_fg_tune = FG_TUNE_DEFAULT;
+static long long g_fg_tune_stamp = -1;
 /* the fixed HUD rectangles (minimap, compass) shown from the nearer real frame; /data/ps5-fg-nohudmask turns it off */
 static volatile bool g_fg_hud_mask = true;
 /* HDR output: the game's display buffers are 2:10:10:10 words instead of four bytes, and the resolve pass unpacks
@@ -372,9 +391,111 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
 }
 
 /* with the live switches (the worker thread) */
+/* a plain decimal number ("12", "-0.5", ".25"); false if there is none */
+static bool fg_parse_num(const char *p, float *out)
+{
+    float sign = 1.0f, v = 0.0f, scale = 1.0f;
+    bool any = false, frac = false;
+    if (*p == '-')
+        sign = -1.0f, p++;
+    else if (*p == '+')
+        p++;
+    for (; *p; p++)
+    {
+        if (*p >= '0' && *p <= '9')
+        {
+            any = true;
+            if (frac)
+                scale *= 0.1f, v += (float)(*p - '0') * scale;
+            else
+                v = v * 10.0f + (float)(*p - '0');
+        }
+        else if (*p == '.' && !frac)
+            frac = true;
+        else
+            break;
+    }
+    if (any)
+        *out = sign * v;
+    return any;
+}
+static float fg_clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static void fg_tune_poll(void)
+{
+    struct stat st;
+    const long long stamp = stat("/data/ps5-fg-tune.txt", &st) == 0
+                                ? (long long)st.st_mtime * 1000003LL + (long long)st.st_size
+                                : -2;
+    if (stamp == g_fg_tune_stamp)
+        return;
+    g_fg_tune_stamp = stamp;
+    fg_tune t = FG_TUNE_DEFAULT;
+    if (stamp != -2)
+    {
+        char buf[1024];
+        const int fd = open("/data/ps5-fg-tune.txt", O_RDONLY);
+        ssize_t n = fd >= 0 ? read(fd, buf, sizeof(buf) - 1) : -1;
+        if (fd >= 0)
+            close(fd);
+        buf[n > 0 ? n : 0] = 0;
+        for (char *line = buf; line && *line;)
+        {
+            char *next = strchr(line, '\n');
+            if (next)
+                *next++ = 0;
+            char *eq = strchr(line, '=');
+            float v = 0.0f;
+            if (line[0] != '#' && eq && fg_parse_num(eq + 1, &v))
+            {
+                *eq = 0;
+                if (!strcmp(line, "dilate"))
+                    t.dilate = (uint32_t)fg_clampf(v, 0.0f, 3.0f);
+                else if (!strcmp(line, "occ_ratio"))
+                    t.occ_ratio = fg_clampf(v, 0.05f, 5.0f);
+                else if (!strcmp(line, "occ_min"))
+                    t.occ_min = fg_clampf(v, 0.0f, 100.0f);
+                else if (!strcmp(line, "still_du"))
+                    t.still_du = fg_clampf(v, 0.0f, 64.0f);
+                else if (!strcmp(line, "conflict_thr"))
+                    t.conflict_thr = fg_clampf(v, 0.0f, 255.0f);
+                else if (!strcmp(line, "conflict_mix"))
+                    t.conflict_mix = fg_clampf(v, 0.0f, 1.0f);
+                else if (!strcmp(line, "edge_thr"))
+                    t.edge_thr = fg_clampf(v, 0.01f, 100.0f);
+                else if (!strcmp(line, "edge_mix"))
+                    t.edge_mix = fg_clampf(v, 0.0f, 1.0f);
+                else if (!strcmp(line, "occ_zwin"))
+                    t.occ_zwin = fg_clampf(v, 0.0f, 100.0f);
+                else if (!strcmp(line, "conflict_pick"))
+                    t.conflict_pick = v >= 0.5f ? 1u : 0u;
+                else if (!strcmp(line, "panel"))
+                    t.panel = (uint32_t)fg_clampf(v, 0.0f, 2.0f);
+                else if (!strcmp(line, "border"))
+                    t.border = fg_clampf(v, 0.0f, 400.0f);
+                else if (!strcmp(line, "compass"))
+                    t.compass = v >= 0.5f ? 1u : 0u;
+                else if (!strcmp(line, "hole"))
+                    t.hole = (uint32_t)fg_clampf(v, 0.0f, 3.0f);
+                else if (!strcmp(line, "soft"))
+                    t.soft = v >= 0.5f ? 1u : 0u;
+                else if (!strcmp(line, "shade"))
+                    t.shade = v >= 0.5f ? 1u : 0u;
+            }
+            line = next;
+        }
+    }
+    g_fg_tune = t;
+    flog("/data/ps5-worker.txt",
+         "live: tune %s: dilate %u occ_ratio %.3f occ_min %.2f still_du %.2f conflict_thr %.1f conflict_mix %.2f "
+         "edge_thr %.3f edge_mix %.2f occ_zwin %.2f conflict_pick %u panel %u border %.0f compass %u hole %u soft %u shade %u\n",
+         stamp == -2 ? "defaults (no /data/ps5-fg-tune.txt)" : "from /data/ps5-fg-tune.txt", t.dilate,
+         (double)t.occ_ratio, (double)t.occ_min, (double)t.still_du, (double)t.conflict_thr, (double)t.conflict_mix,
+         (double)t.edge_thr, (double)t.edge_mix, (double)t.occ_zwin, t.conflict_pick, t.panel, (double)t.border, t.compass, t.hole, t.soft, t.shade);
+}
 static void mvfg_poll(void)
 {
     struct stat st;
+    fg_tune_poll();
     const bool mask = stat("/data/ps5-fg-nohudmask", &st) != 0;
     if (mask != g_fg_hud_mask)
     {
@@ -489,6 +610,17 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     pc.sx = (float)FG_OW / (float)rw;
     pc.sy = (float)FG_OH / (float)rh;
     pc.near_z = near_z;
+    pc.flags = (g_fg_tune.dilate & 3u) | (g_fg_tune.conflict_pick ? 4u : 0u) | ((g_fg_tune.panel & 3u) << 3) |
+               (g_fg_tune.compass ? 0u : 32u) | ((g_fg_tune.hole & 3u) << 6) | (g_fg_tune.soft ? 256u : 0u) | (g_fg_tune.shade ? 512u : 0u);
+    pc.occ_ratio = g_fg_tune.occ_ratio;
+    pc.occ_min = g_fg_tune.occ_min;
+    pc.still_du = g_fg_tune.still_du;
+    pc.conflict_thr = g_fg_tune.conflict_thr;
+    pc.conflict_mix = g_fg_tune.conflict_mix;
+    pc.edge_thr = g_fg_tune.edge_thr;
+    pc.edge_mix = g_fg_tune.edge_mix;
+    pc.occ_zwin = g_fg_tune.occ_zwin;
+    pc.border = g_fg_tune.border;
     /* did the game run its upscaler (new motion) since the last block? */
     const uint64_t calls = g_mv_calls;
     const uint64_t new_calls = calls - g_fg_calls_seen;
