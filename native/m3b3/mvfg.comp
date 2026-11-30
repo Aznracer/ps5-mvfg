@@ -34,6 +34,22 @@ layout(push_constant) uniform PC
     float sx;      // output_w / float(rw)
     float sy;      // output_h / float(rh)
     float near_z;  // live camera near plane in metres (upscaler input +0x40)
+    /* live tuning (/data/ps5-fg-tune.txt, mvfg.inc); the defaults reproduce the untuned shader exactly */
+    uint flags;         // bits 0-1 dilate (pass 1: 0 none, 1 5-tap cross = default, 2..3 nearest-depth box of that
+                        // radius); bit 2 conflict_pick (1 = always B's warp); bits 3-4 panel (minimap: 1 = warped samples
+                        // on the panel get no weight + its rounded box, 2 = 1 + the icon row above); bit 5 = interpolate
+                        // the compass bar instead of keeping it real; bits 6-7 hole (spots nothing of B landed on:
+                        // 1 = the real frame where B's sample would come from outside the picture, i.e. the strip
+                        // at an edge the scene moves away from; 2 = the real frame in every such spot)
+    float occ_ratio;    // resolve: motion-vector occlusion, relative disagreement (default 0.45)
+    float occ_min;      // resolve: motion-vector occlusion, minimum disagreement in pixels (default 3.5)
+    float still_du;     // resolve: real frames this close at a pixel = screen-still content (default 4.5)
+    float conflict_thr; // resolve: warped A and B disagree by more than this ...
+    float conflict_mix; // ... -> this much toward one warp instead of the blend (default 0 = off)
+    float edge_thr;     // resolve: depth step across the 3x3 (far/near - 1) that marks a silhouette ...
+    float edge_mix;     // ... >= 0.5: the real frame there (default 0 = off)
+    float occ_zwin;     // resolve: the motion occlusion test runs while A is at most this much farther (default 0.05)
+    float border;       // resolve: real frame within this many 4K pixels of the edge / where a warp leaves (0 = off)
 } pc;
 
 uint slot_of(uint frame) { return frame % 3u; }
@@ -77,17 +93,40 @@ void main()
     const float d0 = uintBitsToFloat(w0.y);
     float bd = (d0 > 0.0) ? d0 : 0.0;
     vec2 bm = unpackHalf2x16(w0.x);
-    const ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
-    for (int k = 0; k < 4; ++k)
+    const uint dilate = pc.flags & 3u;
+    if (dilate == 1u)
     {
-        const ivec2 q = clamp(o + offs[k], ivec2(0), lim);
-        const uvec2 w = snap.px[base + uint(q.y) * MAX_RW + uint(q.x)];
-        const float d = uintBitsToFloat(w.y);
-        if (d > bd * 1.015 + 1e-5)
+        const ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+        for (int k = 0; k < 4; ++k)
         {
-            bd = d;
-            bm = unpackHalf2x16(w.x);
+            const ivec2 q = clamp(o + offs[k], ivec2(0), lim);
+            const uvec2 w = snap.px[base + uint(q.y) * MAX_RW + uint(q.x)];
+            const float d = uintBitsToFloat(w.y);
+            if (d > bd * 1.015 + 1e-5)
+            {
+                bd = d;
+                bm = unpackHalf2x16(w.x);
+            }
         }
+    }
+    else if (dilate >= 2u)
+    {
+        /* the nearest depth in a (2r+1)^2 box carries its motion over the silhouette (wider than the cross) */
+        const int rad = int(dilate);
+        for (int dy = -rad; dy <= rad; ++dy)
+            for (int dx = -rad; dx <= rad; ++dx)
+            {
+                if (dx == 0 && dy == 0)
+                    continue;
+                const ivec2 q = clamp(o + ivec2(dx, dy), ivec2(0), lim);
+                const uvec2 w = snap.px[base + uint(q.y) * MAX_RW + uint(q.x)];
+                const float d = uintBitsToFloat(w.y);
+                if (d > bd * 1.015 + 1e-5)
+                {
+                    bd = d;
+                    bm = unpackHalf2x16(w.x);
+                }
+            }
     }
     imageStore(dil, o, vec4(bm, bd, 1.0));
     const uint i = uint(o.y) * MAX_RW + uint(o.x);
@@ -268,6 +307,75 @@ vec4 px(vec4 b)
     return vec4(float(w & 1023u), float((w >> 10) & 1023u), float((w >> 20) & 1023u), float(w >> 30) * 4.0) * 0.25;
 }
 vec4 fetch(sampler2D s, ivec2 q) { return px(texelFetch(s, q, 0)); }
+/* the minimap panel's rounded rectangle at 4K (PR #27, 13.60 screenshots), grown by `grow` pixels */
+bool on_minimap(vec2 q, float grow)
+{
+    return distance(q, clamp(q, vec2(94.0, 1797.0), vec2(638.0, 2075.0))) <= 30.5 + grow;
+}
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+float d_ab(vec2 q)
+{
+    const ivec2 i = ivec2(q);
+    const vec3 d = abs(fetch(frameA, i).rgb - fetch(frameB, i).rgb);
+    return max(d.r, max(d.g, d.b));
+}
+/* is a HUD element on screen at all (owner 2026-11-30: on foot the minimap and bars fade out, and the kept-real
+ * rectangle then lagged at the game's rate over the moving world)? Shown, it barely changes between the two frames
+ * while the world beside it does; hidden, it changes like the world. 12 points on it against 12 beside it. */
+bool shown(vec2 lo, vec2 hi, vec2 ref)
+{
+    float din = 0.0, dout = 0.0;
+    for (int k = 0; k < 12; ++k)
+    {
+        const vec2 f = vec2(float(k & 3) + 0.5, float(k >> 2) + 0.5) / vec2(4.0, 3.0);
+        const vec2 q = mix(lo, hi, f);
+        din += d_ab(q);
+        dout += d_ab(q + ref);
+    }
+    /* lean toward "shown" (owner 2026-11-30: the minimap flickered between kept and generated while driving): only
+     * hidden when the world beside it moves a lot and it moves about as much */
+    return din < 0.8 * dout + 48.0;
+}
+/* the three bars are thin (about 27 pixels at 4K, centres y 70 / 129 / 188, x 128..357): sample on them, not between */
+bool bars_on()
+{
+    float din = 0.0, dout = 0.0;
+    for (int k = 0; k < 12; ++k)
+    {
+        const vec2 q = vec2(160.0 + 50.0 * float(k & 3), k < 4 ? 70.0 : (k < 8 ? 129.0 : 188.0));
+        din += d_ab(q);
+        dout += d_ab(q + vec2(500.0, 0.0));
+    }
+    return din < 0.8 * dout + 48.0;
+}
+bool minimap_shown() { return shown(vec2(140.0, 1830.0), vec2(600.0, 2040.0), vec2(700.0, 0.0)); }
+bool bars_shown() { return bars_on(); }
+bool money_shown() { return shown(vec2(3460.0, 40.0), vec2(3780.0, 130.0), vec2(-520.0, 60.0)); }
+/* subtitles (owner 2026-11-30: cutscene subtitles ghosted): in a band at the bottom centre at 4K, a text pixel is
+ * light, grey and the same in both real frames. Kept small: the game crashed while the driver compiled a bigger
+ * version (tune18). */
+bool sub_px(vec2 q)
+{
+    if (q.x < 700.0 || q.x >= 3140.0 || q.y < 1930.0 || q.y >= 2130.0)
+        return false;
+    const ivec2 i = ivec2(q);
+    const vec3 b = fetch(frameB, i).rgb, d = abs(fetch(frameA, i).rgb - b);
+    const float l = luma(b);
+    /* looser than tune18b (owner 2026-11-30: the top line of two-line subtitles flickered): the letters' soft edges
+     * mix with the moving picture behind them, so they change a little between frames and are a little darker */
+    return max(d.r, max(d.g, d.b)) < 40.0 && l > (hdr() ? 85.0 : 135.0) && max(b.r, max(b.g, b.b)) - min(b.r, min(b.g, b.b)) < 0.15 * l + 10.0;
+}
+bool hud_at(vec2 q, float grow)
+{
+    /* the minimap and the icon row above it */
+    if (on_minimap(q, grow) || (q.x >= 40.0 - grow && q.x < 660.0 + grow && q.y >= 1640.0 - grow && q.y < 1800.0 + grow))
+        return minimap_shown();
+    if (q.x >= 40.0 - grow && q.x < 520.0 + grow && q.y >= 20.0 - grow && q.y < 240.0 + grow)
+        return bars_shown();
+    if (q.x >= 3400.0 - grow && q.x < 3820.0 + grow && q.y >= 20.0 - grow && q.y < 150.0 + grow)
+        return money_shown();
+    return false;
+}
 vec4 bilinear(sampler2D s, vec2 q, vec2 fsz)
 {
     if (!hdr())
@@ -289,6 +397,11 @@ vec4 bytes(vec3 c, float a)
     const uint w = v.r | (v.g << 10) | (v.b << 20) | (uint(clamp(a + 0.5, 0.0, 3.0)) << 30);
     return vec4(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u), float(w >> 24)) / 255.0;
 }
+/* the nearer real frame, as stored (raw words: right for 8-bit and packed 10-bit alike) */
+void store_real(ivec2 p)
+{
+    imageStore(outImg, p, pc.t < 0.5 ? texelFetch(frameA, p, 0) : texelFetch(frameB, p, 0));
+}
 void main()
 {
     const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -301,7 +414,7 @@ void main()
     if (tags.tag[slot_of(pc.seq)] == (pc.seq | STALE) || tags.tag[slot_of(pc.seq - 1u)] == ((pc.seq - 1u) | STALE) ||
         tags.tag[slot_of(pc.seq)] == (pc.seq | CUT))
     {
-        imageStore(outImg, p, pc.t < 0.5 ? texelFetch(frameA, p, 0) : texelFetch(frameB, p, 0));
+        store_real(p);
         return;
     }
     if (tags.tag[slot_of(pc.seq)] != pc.seq)
@@ -310,21 +423,109 @@ void main()
         imageStore(outImg, p, texelFetch(frameB, p, 0));
         return;
     }
+    const vec2 c = vec2(p) + 0.5;
+    const uint panel = (pc.flags >> 3) & 3u;
+    /* the HUD's fixed overlays, never interpolated (owner 2026-11-28: the minimap is see-through, so the world moves
+     * under it and no per-pixel rule can tell them apart): the nearer real frame, so the map updates at the game's own
+     * rate, sharp. Decided first, so those pixels skip the warp entirely. */
+    if ((pc.hud_mask & 1u) != 0u)
+    {
+        const bool minimap = panel == 0u ? (p.x >= 40 && p.x < 720 && p.y >= 1720 && p.y < 2150)
+                                         : (hud_at(c, 0.0) ||
+                                            (panel >= 2u && p.x >= 150 && p.x < 640 && p.y >= 1650 && p.y < 1767));
+        const bool compass = (pc.flags & 32u) == 0u && p.x >= 1320 && p.x < 2520 && p.y >= 30 && p.y < 170;
+        if (minimap || compass)
+        {
+            store_real(p);
+            return;
+        }
+    }
+    /* tuning (subs, flags bit 10): subtitle letters from the real frame, and no warp drags them */
+    const bool subs = (pc.flags & 1024u) != 0u;
+    if (subs && sub_px(c))
+    {
+        store_real(p);
+        return;
+    }
     const vec2 S2 = vec2(pc.sx, pc.sy);
     const ivec2 rlim = ivec2(int(pc.rw) - 1, int(pc.rh) - 1);
-    const vec2 fsz = vec2(textureSize(frameA, 0));
-    const vec2 c = vec2(p) + 0.5;
     const ivec2 r = clamp(ivec2(c / S2), ivec2(0), rlim);
+    /* tuning (edge): at silhouettes (a large depth step in frame j's 3x3) the warp tears; the real frame there */
+    if (pc.edge_mix >= 0.5)
+    {
+        const uint eb = slot_of(pc.seq) * RN;
+        float zn = 1e30, zf = 0.0;
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                const ivec2 q = clamp(r + ivec2(dx, dy), ivec2(0), rlim);
+                const float z = min(metres(uintBitsToFloat(snap.px[eb + uint(q.y) * MAX_RW + uint(q.x)].y)), 2000.0);
+                zn = min(zn, z);
+                zf = max(zf, z);
+            }
+        if (zf > zn * (1.0 + pc.edge_thr))
+        {
+            store_real(p);
+            return;
+        }
+    }
     const vec4 v = imageLoad(lvl0, r);
     const vec2 m = v.xy * S2;
-    const bool hole = keys.k[pc.half_ * RN + uint(r.y) * MAX_RW + uint(r.x)] == 0u;
     const vec2 qA = c + pc.t * m;
     const vec2 qB = c - (1.0 - pc.t) * m;
-    const vec4 cA = bilinear(frameA, qA, fsz);
-    const vec4 cB = bilinear(frameB, qB, fsz);
     const vec2 lim = vec2(osz);
     const bool inA = all(greaterThanEqual(qA, vec2(0.0))) && all(lessThan(qA, lim));
     const bool inB = all(greaterThanEqual(qB, vec2(0.0))) && all(lessThan(qB, lim));
+    /* tuning (border): at the screen's edges part of one frame is outside the picture and the warp repeats what is
+     * left; the real frame in that band and wherever a warp leaves the picture */
+    /* tuning (panel): a warped sample landing on the minimap panel carries its colours into the scene next to it (the
+     * mirrored outline); it gets no weight, and when both land there, the real frame */
+    bool pA = false, pB = false;
+    if (panel != 0u && (pc.hud_mask & 1u) != 0u)
+    {
+        pA = hud_at(qA, 2.0);
+        pB = hud_at(qB, 2.0);
+    }
+    if (subs)
+    {
+        pA = pA || sub_px(qA);
+        pB = pB || sub_px(qB);
+    }
+    {
+        if (pA && pB)
+        {
+            store_real(p);
+            return;
+        }
+    }
+    const bool hole = keys.k[pc.half_ * RN + uint(r.y) * MAX_RW + uint(r.x)] == 0u;
+    /* tuning (hole): an empty spot's motion is only a guess from around it; at speed, the strip at the edge the road
+     * moves toward guesses into the car and copies it there (the ghost plate at the bottom). The real frame instead. */
+    const uint hole_mode = (pc.flags >> 6) & 3u;
+    if (hole && hole_mode >= 1u && !inB)
+    {
+        store_real(p);
+        return;
+    }
+    /* (hole 3, the strip warped along the road's motion, was dropped in tune18b to keep the shader small; 3 = 1) */
+    /* hole 2: how much of the neighbourhood is empty, so a sparse scatter at speed (the road stretching toward the
+     * camera, every few rows empty) does not alternate real and warped pixel by pixel (owner 2026-11-30: shadows
+     * flickering under the car); the real frame in proportion, applied at the end */
+    float hfrac = 0.0;
+    if (hole_mode == 2u)
+    {
+        const uint kb = pc.half_ * RN;
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                const ivec2 q = clamp(r + ivec2(dx, dy), ivec2(0), rlim);
+                hfrac += keys.k[kb + uint(q.y) * MAX_RW + uint(q.x)] == 0u ? 1.0 : 0.0;
+            }
+        hfrac = clamp((hfrac / 9.0 - 0.1) * 2.5, 0.0, 1.0);
+    }
+    const vec2 fsz = vec2(textureSize(frameA, 0));
+    const vec4 cA = bilinear(frameA, qA, fsz);
+    const vec4 cB = bilinear(frameB, qB, fsz);
     const uint prev = pc.seq - 1u;
     const bool prev_ok = (tags.tag[slot_of(prev)] & ~CUT) == prev;
 
@@ -363,10 +564,10 @@ void main()
             visA = zA > zP * 0.985 - 0.02 && zA < zP * 1.35 + 2.0;
             /* Motion-vector occlusion: catches character feet / vehicle tires & bumper against the road
              * where zA ≈ zP but mvA strongly disagrees with v.xy. */
-            if (visA && zA < zP * 1.05 + 0.30)
+            if (visA && zA < zP * (1.0 + pc.occ_zwin) + 0.30)
             {
                 const float vlen = max(length(v.xy), length(mvA));
-                if (vlen > 3.0 && length(mvA - v.xy) > max(3.5, 0.45 * vlen))
+                if (vlen > 3.0 && length(mvA - v.xy) > max(pc.occ_min, pc.occ_ratio * vlen))
                     visA = false;
             }
         }
@@ -374,7 +575,28 @@ void main()
         both_vis = visA && visB;
         wA = both_vis ? (1.0 - pc.t) : (visA ? 1.0 : (visB ? 0.0 : (1.0 - pc.t)));
     }
+    if (pA != pB)
+    {
+        both_vis = false;
+        wA = pA ? 0.0 : 1.0;
+    }
     vec4 o = cA * wA + cB * (1.0 - wA);
+    bool conflict = false;
+    /* tuning (conflict): both warps trusted but clearly different colours = a double image; lean toward one warp */
+    if (both_vis && pc.conflict_mix > 0.0)
+    {
+        const vec3 cv = abs(cA.rgb - cB.rgb);
+        const float cd = max(cv.r, max(cv.g, cv.b)) * (hdr() ? 2.15 : 1.0);
+        /* soft (flags bit 8): ramp in from thr to 2*thr, so busy road texture under a moving shadow does not flip
+         * pixel by pixel between the two warps (the speckle) */
+        const float k = (pc.flags & 256u) != 0u ? clamp((cd - pc.conflict_thr) / max(pc.conflict_thr, 1.0), 0.0, 1.0)
+                                                : (cd > pc.conflict_thr ? 1.0 : 0.0);
+        if (k > 0.0)
+        {
+            o = mix(o, ((pc.flags & 4u) != 0u || pc.t >= 0.5) ? cB : cA, pc.conflict_mix * k);
+            conflict = true;
+        }
+    }
 
     /* Screen-space HUD and stationary shadow consistency.
      * In HDR10 ST.2084 PQ, 5..250 nits spans ~0.33 of [0,1], so scale PQ differences by 2.15x
@@ -384,7 +606,7 @@ void main()
     const vec3 dd = abs(a0.rgb - b0.rgb);
     const float du = max(dd.r, max(dd.g, dd.b)) * pq_scale;
     const float mlen = length(m);
-    if (du < 4.5 && mlen > 2.0)
+    if (du < pc.still_du && mlen > 2.0)
         o = (a0 + b0) * 0.5;
     else if (both_vis && mlen > 3.0)
     {
@@ -396,16 +618,43 @@ void main()
         const float w_stay  = w_ratio * w_du * w_dw;
         o = mix(o, a0 * (1.0 - pc.t) + b0 * pc.t, w_stay);
     }
-    /* the HUD's fixed overlays, never interpolated (owner 2026-11-28: the minimap still ghosted looking left/right -
-     * it is SEE-THROUGH, so the world moves under the map and no per-pixel rule can tell them apart): the nearer real
-     * frame, so the map updates at the game's own rate, sharp. 4K rectangles from capture-20261128-183039 and
-     * calib-20261128-182035: the minimap with its icons (bottom left) and the compass bar (top centre). */
-    if ((pc.hud_mask & 1u) != 0u)
+    /* tuning (border = fade width): the strip at the bottom at speed has no source in either frame, so it shows the
+     * real frame, and the warped picture above it meets it at a hard step (owner 2026-11-30: the bottom "pulls
+     * away"). Fade from the warp to the real frame as a warp's sample nears the edge of the picture. */
+    /* tuning (shade, flags bit 9): where only one warp was trusted (the road coming out from behind the car) the warp
+     * carries the road's lighting with it, but the car's shadow stays with the car (owner 2026-11-30: the shadow
+     * behind the car flickering). When both real frames agree on the brightness here, keep the warp's texture at
+     * their brightness. Not where both warps were trusted, so a lane line passing through keeps its brightness. */
+    /* also where the two warps disagree (owner 2026-11-30: speckle at the tip of the car's shadow, both warps
+     * trusted but one carries the shadow, the other the lit road) */
+    if ((pc.flags & 512u) != 0u && (!both_vis || conflict) && mlen > 3.0)
     {
-        const bool minimap = p.x >= 40 && p.x < 720 && p.y >= 1720 && p.y < 2150;
-        const bool compass = p.x >= 1320 && p.x < 2520 && p.y >= 30 && p.y < 170;
-        if (minimap || compass)
-            o = pc.t < 0.5 ? a0 : b0;
+        float la = 0.0, lb = 0.0;
+        for (int k = 0; k < 4; ++k)
+        {
+            const ivec2 q = clamp(p + ivec2((k & 1) * 4 - 2, (k >> 1) * 4 - 2), ivec2(0), osz - 1);
+            la += luma(fetch(frameA, q).rgb);
+            lb += luma(fetch(frameB, q).rgb);
+        }
+        la *= 0.25;
+        lb *= 0.25;
+        const float ls = 0.5 * (la + lb), lo = luma(o.rgb);
+        if (abs(la - lb) < 0.3 * ls + 2.0 && lo > 1.0)
+            o.rgb *= clamp(lo, ls * 0.8, ls * 1.25 + 2.0) / lo;
+    }
+    if (hfrac > 0.0)
+        o = mix(o, pc.t < 0.5 ? a0 : b0, hfrac);
+    if (pc.border > 0.0)
+    {
+        /* only as wide as the warp actually travels toward that edge (owner 2026-11-30: with a fixed width the
+         * screen's edges lagged when panning slowly) */
+        const vec2 ea = min(qA, lim - qA), eb = min(qB, lim - qB);
+        const float wa = min(pc.border, pc.t * mlen), wb = min(pc.border, (1.0 - pc.t) * mlen);
+        const float ka = clamp(1.0 - min(ea.x, ea.y) / max(wa, 1.0), 0.0, 1.0);
+        const float kb = clamp(1.0 - min(eb.x, eb.y) / max(wb, 1.0), 0.0, 1.0);
+        const float k = max(ka, kb);
+        if (k > 0.0)
+            o = mix(o, pc.t < 0.5 ? a0 : b0, k);
     }
     imageStore(outImg, p, bytes(o.rgb, b0.a));
 }

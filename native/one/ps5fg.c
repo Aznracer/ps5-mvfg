@@ -91,6 +91,23 @@ typedef struct app_info {
 } app_info_t;
 int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
 
+/* on-screen notification (ps5-payload-sdk samples/hello_world; same as pssroff/fwprobe) */
+typedef struct notify_request {
+    char useless1[45];
+    char message[3075];
+} notify_request_t;
+int sceKernelSendNotificationRequest(int, notify_request_t *, size_t, int);
+static void notify(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void notify(const char *fmt, ...) {
+    notify_request_t req;
+    memset(&req, 0, sizeof(req));
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(req.message, sizeof(req.message), fmt, ap);
+    va_end(ap);
+    (void)sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+}
+
 static void out(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void out(const char *fmt, ...) {
     char line[1024];
@@ -389,6 +406,11 @@ int main(void) {
 #else
     watch_registrations(pid, base, "before the module load");
     const int r = m3b3c_main();
+    /* owner 2026-11-30: a notification when frame generation starts in the game */
+    if (r == 0)
+        notify("Frame generation is ON");
+    else
+        notify("Frame generation did not start (%d).\nClose the game; if it repeats, restart the PS5.", r);
     watch_registrations(pid, base, "during the module load");
 #if !ONE_60 /* the 30->60 module has no apply hook to publish the inputs */
     if (r == 0)

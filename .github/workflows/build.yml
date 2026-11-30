@@ -1,0 +1,40 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      PS5SX2_SHA: 6ca7271e90ae0b7907d602fdd2543ba1796edfb6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LLVM 18, zlib and the shader compiler
+        run: sudo apt-get update && sudo apt-get install -y clang-18 lld-18 llvm-18 zlib1g-dev glslang-tools spirv-tools
+      - name: Put LLVM 18 first on PATH
+        run: echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+      - name: Fetch the PS5SX2 parts the module build uses
+        run: |
+          git init -q PS5SX2
+          cd PS5SX2
+          git remote add origin https://github.com/Swordpdf/PS5SX2
+          git config core.sparseCheckout true
+          printf '%s\n' ps5/proto/native/tooling ps5/coreorbis/orbis-shims 3rdparty/vulkan/include > .git/info/sparse-checkout
+          git fetch -q --depth 1 --filter=blob:none origin "$PS5SX2_SHA"
+          git checkout -q FETCH_HEAD
+      - name: Toolchain
+        run: bash toolchain/setup.sh
+      - name: Launch hook blob
+        run: PS5_PAYLOAD_SDK="$PWD/toolchain/ps5-payload-sdk" LLVM_BIN=/usr/lib/llvm-18/bin bash native/m2r/build.sh
+      - name: Shaders, module and payload
+        run: PS5SX2="$PWD/PS5SX2" bash toolchain/build-all.sh
+      - name: pssroff
+        run: PS5_PAYLOAD_SDK="$PWD/toolchain/ps5-payload-sdk" bash native/patch/build.sh
+      - name: Checksums
+        run: sha256sum native/one/ps5-fg-tester.elf native/patch/pssroff.elf
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ps5-fg-${{ github.sha }}
+          path: |
+            native/one/ps5-fg-tester.elf
+            native/patch/pssroff.elf
