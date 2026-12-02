@@ -401,14 +401,30 @@ void main()
     float zA0 = to_z(dmA0.z);
 
     // 1. Bottom/side screen-exit hole recovery while driving fast (road exiting bottom strip)
+    /* 2026-12-01 (13.60 Pro debug capture 215128, driving fast): the road just behind the player's car is a hole (its
+     * texels in A were under the car and projected nowhere). With the hole's filled motion nearer than the road (the
+     * car's own) the recovery below did not run, and even when it did, B was never allowed in a hole: A's sample
+     * landed on the car (velocity-rejected) and the pixel was held unwarped - a slab of stale road under the bumper,
+     * growing with speed. Now both real frames' own road at o (near, same depth) always gives the motion, and then
+     * B's sample (down the road, behind the car) is used. */
+    bool holeFixed = false;
     if (hole)
     {
-        bool sameNear = (zB0 < 12.0) && (zA0 > zB0 * 0.85 - 0.10 && zA0 < zB0 * 1.18 + 0.15);
-        if (sameNear && zP > max(zA0, zB0) * 1.12 + 0.15)
+        /* any distance, not only < 12 m: the hole is the whole band along the screen's sides and bottom that the
+         * road leaves (debug 215128: striped orange, its edge a straight line) - at the sides the road / barrier is
+         * farther than 12 m, kept the filled motion and lagged ("pulling away") */
+        bool sameSurf = (zA0 > zB0 * 0.85 - 0.10 && zA0 < zB0 * 1.18 + 0.15);
+        if (sameSurf)
         {
-            mGame = dmB0.xy;
+            /* 2026-12-01 (A11 capture 221430, under trees at speed: the band still "pulling away", less): B's motion at
+             * o is the motion of the road point that is at o in B, which came from further up the screen and moves
+             * slower than the one at o in A (the road speeds up toward the bottom) - too little motion, the band
+             * lagged. The point at o at time t is between the two: their motions mixed by t (as the sky-gap branch
+             * below does). */
+            mGame = mix(dmA0.xy, dmB0.xy, t);
             m2 = dot(mGame, mGame);
             zP = 0.5 * (zA0 + zB0);
+            holeFixed = true;
         }
     }
     // 2. Foliage sky-gap & thin-pole splat de-dilation:
@@ -477,7 +493,7 @@ void main()
         }
     }
 
-    bool visB = !hole && inB;
+    bool visB = (!hole || holeFixed) && inB;
     bool haloB = false;
     if (visB)
     {
