@@ -90,12 +90,31 @@ vec4 fetch_col(sampler2D s, ivec2 p, ivec2 hi)
  * the road's motion) at the real frames' brightness here (the shadow stays where the car is). Brightness from 5 points
  * (here and 6 px around), so the shadow's edge keeps its shape and the road's grain is not copied. Instead of the real
  * frames here, whose road stood still inside the shadow: a road joint torn at its edge, the shadow "pulling away". */
+/* 2026-12-01 (capture 225335, regular + debug): how screen-still the lighting at o is - the two real frames' local
+ * brightness (o and 4 points 10 px away) the same: the player's car's own shadow, which stays put on the screen while
+ * the road under it moves. 1 = still, 0 = it moves (tree shadows on the road, texture at speed). */
+float lit_still(ivec2 o, ivec2 hiPx)
+{
+    float la = 0.0, lb = 0.0;
+    for (int k = 0; k < 5; k++)
+    {
+        ivec2 d = ivec2(k == 1 ? 10 : (k == 2 ? -10 : 0), k == 3 ? 10 : (k == 4 ? -10 : 0));
+        ivec2 q = clamp(o + d, ivec2(0), hiPx);
+        la += dot(fetch_col(frameA, q, hiPx).rgb, vec3(0.299, 0.587, 0.114));
+        lb += dot(fetch_col(frameB, q, hiPx).rgb, vec3(0.299, 0.587, 0.114));
+    }
+    return 1.0 - smoothstep(0.06, 0.14, abs(la - lb) / (max(la, lb) + 40.0));
+}
+
 vec3 shade_mix(vec3 base, ivec2 o, vec3 u0, float t, float wB, vec2 qA, vec2 qB, vec2 invFsz, ivec2 hiPx)
 {
     float lu = dot(u0, vec3(0.299, 0.587, 0.114)), lw = dot(base, vec3(0.299, 0.587, 0.114));
-    for (int k = 0; k < 4; k++)
+    /* 2026-12-01 (capture 231322): 8 points, not 4 - the ratio comes out of moving road texture, and with 4 it shimmered
+     * frame to frame under the car's rear (the shadow's edge flickered) */
+    for (int k = 0; k < 8; k++)
     {
-        vec2 d = vec2(k == 0 ? 6.0 : (k == 1 ? -6.0 : 0.0), k == 2 ? 6.0 : (k == 3 ? -6.0 : 0.0));
+        vec2 d = k < 4 ? vec2(k == 0 ? 6.0 : (k == 1 ? -6.0 : 0.0), k == 2 ? 6.0 : (k == 3 ? -6.0 : 0.0))
+                       : vec2((k & 1) == 0 ? 4.0 : -4.0, k < 6 ? 4.0 : -4.0);
         ivec2 q = clamp(o + ivec2(d), ivec2(0), hiPx);
         lu += dot(mix(fetch_col(frameA, q, hiPx).rgb, fetch_col(frameB, q, hiPx).rgb, t), vec3(0.299, 0.587, 0.114));
         lw += dot(mix(sample_col(frameA, qA + d, invFsz, hiPx).rgb, sample_col(frameB, qB + d, invFsz, hiPx).rgb, wB),
@@ -768,8 +787,19 @@ void main()
 
     /* one call site for still_ui (inlined: six sites made the shader half again as big) - the shaded and one-warp
      * paths, only where the two real frames agree at o */
+    /* 2026-12-01 (capture 225335): the one-warp bands along the bottom and sides at speed (debug: orange A only,
+     * purple B only) dragged the car's own shadow with the road - a dark bar beside / under the car, a lighter slab
+     * where the shadow left. Those are re-lit too now, near the camera and while moving; and every re-light only as
+     * far as the lighting at o is screen-still (lit_still), so shadows that move with the road are never re-lit from
+     * the real frames (the band A4 showed under trees). */
+    if (shadeW < 0.0 && (dbg == 6 || dbg == 8) && m2 > 16.0 && zP < 30.0)
+        shadeW = dbg == 6 ? 0.0 : 1.0;
     if (shadeW >= 0.0)
-        outRgb = mix(outRgb, shade_mix(outRgb, o, u0, t, shadeW, qA, qB, invFsz, hiPx), shadeK);
+    {
+        float k = shadeK * lit_still(o, hiPx);
+        if (k > 0.0)
+            outRgb = mix(outRgb, shade_mix(outRgb, o, u0, t, shadeW, qA, qB, invFsz, hiPx), k);
+    }
     if ((dbg == 3 || (dbg >= 6 && dbg <= 10)) && du < 3.5 && still_ui(o, hiPx))
         outRgb = holdCol;
 
