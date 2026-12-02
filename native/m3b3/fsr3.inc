@@ -200,6 +200,8 @@ static bool fsr3_pass(VkDevice device, int pass, const VkDescriptorType *types, 
     return rc == VK_SUCCESS;
 }
 
+static bool g_fsr3_sw_tried = false;
+
 static void fsr3_init(VkDevice device, VmaAllocator allocator)
 {
     const char *const L = "/data/ps5-worker.txt";
@@ -245,8 +247,10 @@ static void fsr3_init(VkDevice device, VmaAllocator allocator)
         fsr3_pass(device, FSR3_P_MV_SKEYS, t_mv_skeys, 2) &&
         fsr3_pass(device, FSR3_P_MV_SWRITE, t_mv_swrite, 4) &&
         fsr3_pass(device, FSR3_P_MV_DOWN4, t_mv_down4, 5) &&
-        fsr3_pass(device, FSR3_P_FI_RESOLVE_HW, t_fi_resolve, 8) &&
-        fsr3_pass(device, FSR3_P_FI_RESOLVE_SW, t_fi_resolve, 8);
+        fsr3_pass(device, FSR3_P_FI_RESOLVE_HW, t_fi_resolve, 8);
+    /* 2026-12-01 (13.60 Pro): the SW HDR resolve (pass 16, the biggest shader) is built only when a block first needs
+     * it (fsr3_record) - the console's shader compiler died on a bigger build of it at bring-up, while the HW path
+     * (pass 15) is the one this game uses on the Pro */
     flog(L, "fsr3: %d FSR 3.1 (OF + Fast Tiled FI HW/SW) pipelines -> OF %s, FI %s (%llu ms)\n",
          FSR3_PASSES, ok_of ? "ok" : "FAILED", ok_fi ? "ok" : "FAILED",
          (unsigned long long)(TSC_NS(c0, tsc()) / 1000000ull));
@@ -806,6 +810,21 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         }
 
         const int res_pass = sw_hdr ? FSR3_P_FI_RESOLVE_SW : FSR3_P_FI_RESOLVE_HW;
+        if (res_pass == FSR3_P_FI_RESOLVE_SW && g_fsr3_pipe[res_pass] == VK_NULL_HANDLE)
+        {
+            if (!g_fsr3_sw_tried)
+            {
+                g_fsr3_sw_tried = true;
+                const VkDescriptorType CS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SI = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                       SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ST = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                const VkDescriptorType t_fi_resolve[] = {CS, CS, CS, SI, SI, SI, SB, ST};
+                flog("/data/ps5-worker.txt", "fsr3: SW HDR resolve (pass 16) needed - building it now\n");
+                const bool ok = fsr3_pass(g_fsr3_dev, FSR3_P_FI_RESOLVE_SW, t_fi_resolve, 8);
+                flog("/data/ps5-worker.txt", "fsr3: SW HDR resolve -> %s\n", ok ? "ok" : "FAILED");
+            }
+            if (g_fsr3_pipe[res_pass] == VK_NULL_HANDLE)
+                return false;
+        }
 
         /* Menu / pause (stale) or camera cut: fast passthrough (keeps 120 fps stats counter steady, zero MV/OF work) */
         if (!active)

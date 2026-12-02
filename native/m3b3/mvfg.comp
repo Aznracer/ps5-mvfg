@@ -447,7 +447,11 @@ void main()
          * a still edge. The scene has none while the camera moves; the HUD's text, bars and icons have many, in
          * both directions (a pan along a wire or a roof line gives still edges in one direction only). Offline on
          * seven real pairs: 0 and 0 with the HUD hidden, at least 21 and 8 with the element up. */
-        const ivec4 BOXES[5] = ivec4[5](ivec4(3495, 48, 3785, 205), BOX_BARS, BOX_POPUP, BOX_PHONE, BOX_NOTIF);
+        /* 2026-12-01 (13.60 Pro capture 191704): a sixth grid, the upper part of the vehicle stats panel (name, speed,
+         * acceleration rows at 2940..3800 x 1100..1560, above the phone box) - its votes in tags.tag[9] (cleared with
+         * the others each block, no hold counter), read only by FSR3's resolve */
+        const ivec4 BOXES[6] = ivec4[6](ivec4(3495, 48, 3785, 205), BOX_BARS, BOX_POPUP, BOX_PHONE, BOX_NOTIF,
+                                        ivec4(2900, 1060, 3840, 1560));
         /* each box's grid: x from b.x + 4 while below b.z - 8 in steps of 12, y from b.y + 4 while below b.w - 8 in
          * steps of 10, numbered row by row and box after box; this invocation takes point i, i + stride, ... (one
          * point each with FG_HUD_GROUPS groups and today's boxes, more if the boxes ever outgrow it) */
@@ -458,7 +462,7 @@ void main()
         const uint stride = FG_HUD_GROUPS * 64u;
         uint i = gl_GlobalInvocationID.y * (FG_HUD_GROUPS * 8u) + gl_GlobalInvocationID.x;
         uint base = 0u;
-        for (int e = 0; e < 5; ++e)
+        for (int e = 0; e < 6; ++e)
         {
             const ivec4 b = BOXES[e];
             const uint nx = uint(max((b.z - b.x - 12 + 11) / 12, 0)), ny = uint(max((b.w - b.y - 12 + 9) / 10, 0));
