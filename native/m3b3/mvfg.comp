@@ -2,7 +2,8 @@
 // mvfg.comp - the game motion-vector frame generation (2026-11-28, AI-assisted; MVFG-DESIGN.md option B, phase 3;
 // mvfg.inc records it, HANDOFF item 51). One source, compiled once per pass with -DPASS=n (gen_mvfg_spv_h.sh).
 //
-// Convention (HANDOFF items 48/50): F_k(p) = F_{k-1}(p + 1.5 m_k(p / 1.5)) - motion in render pixels (2560x1440),
+// Convention (HANDOFF items 48/50): F_k(p) = F_{k-1}(p + s m_k(p / s)) - motion in render pixels, s = 3840 / render
+// width (1.5 at a 2560x1440 render, 2 at 1920x1080, 3 at 1280x720; the live size is in the push constants),
 // pointing from the current frame to the previous one; depth reversed-Z, metres = 0.05 / d. The block recorded for
 // frame j runs at frame j+1's flip, when the game's targets hold frame j+1's motion and depth: PASS 0 snapshots those
 // into a 3-slot ring (tagged j+1); the rest generate the frames between j-1 (A, t = 0) and j (B, t = 1) from slot j
@@ -11,12 +12,46 @@
 // passes: 0 snap, 1 prep (3x3 nearest-depth dilation; clears), 2 scatter keys (B's texels to time t, 2x2 footprint,
 // atomicMax of depth: the nearest wins), 3 scatter motion (the winners), 4 pyramid down (farthest valid child),
 // 5 pyramid up (holes take the parent), 6 resolve (4K: two bilinear fetches, A-depth visibility, HUD keep),
-// 7 HUD check (one invocation, before the resolves: is the minimap / compass up? -> tags.tag[3]).
+// 7 HUD check (one invocation, before the resolves: is the minimap / compass up? -> tags.tag[3]),
+// 10 hole motion check (after the pyramid: a hole A does not show with its filled motion takes the background's;
+// was pass 8 before v0.7's Guard took that number).
+//   (#138: pass 7 half_ 2 is the UI masks' self-check; 11 the UI mask, phase 2, 2026-12-01: the game's own UI layer ->
+//   1 bit a pixel, see PASS 11 - it was 10 in #138, the hole check above has that number)
+//   (#163: 12 and 13 UI motion, 2026-12-02: how each 32x32 tile of B's UI moved since A, see PASS 12 - they were 11
+//   and 12 in #163)
+//
+// The exact UI masks (phase 2): the game draws its whole UI into its own 3840x2160 RGBA8 layer and blends it onto the
+// display buffer last (dcbprobe 7/8; display = ui.rgb + scene * (1 - ui.a), checked exactly on real frames). When block
+// j runs (after the game's frame j+1) the layer holds frame j+1's UI (uicap run 2: 3 of 3 captures matched real frame
+// j+1 exactly), so PASS 10 keeps it as frame j+1's mask; the resolve of block j+1 / j+2 reads it as B's / A's. With both
+// masks there (hud_mask bit 9, tags), a warped sample on its frame's UI is thrown out and the UI pixels are the nearer
+// real frame's - every hand-made HUD rule below (boxes, the minimap rim, still edges, the alpha mark) is skipped.
 #extension GL_EXT_samplerless_texture_functions : require
+/* test switches (gen_mvfg_spv_h.sh passes MVFG_DEFS): each r5/r6 vehicle rule can be compiled out to find which one
+ * breaks the HUD at the screen's edge */
+#ifndef MVFG_R5_MOTION
+#define MVFG_R5_MOTION 1
+#endif
+/* r7: OFF. With the looser thresholds the icons on the minimap's rim came out in pieces in a fast pan (automatic pan
+ * test, 11.60, 176-192 px/frame: 3751-7463 broken HUD pixels with it, 16 without; r4, which never had it: 0) */
+#ifndef MVFG_R5_RELAX
+#define MVFG_R5_RELAX 0
+#endif
+#ifndef MVFG_R6_EDGE
+#define MVFG_R6_EDGE 1
+/* r17: the temporal check (resolve below; /data/ps5-fg/switches/notemporal, bit 20, leaves it out; r18 is the same
+ * check for pixels with one visible sample, /data/ps5-fg/switches/noshadowhold, bit 17) */
+#define MVFG_R17_TEMPORAL 1
+#endif
+#ifndef MVFG_HDR_STILL_EDGE
+#define MVFG_HDR_STILL_EDGE 0
+#endif
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
+/* the ring's layout: 2560x1440, the largest render (the game never renders above the size it launched with, and this
+ * is its launch size at a 1440p output). A smaller render fills the top-left pc.rw x pc.rh of each slot, the keys and
+ * the images; the stride stays RW. */
 const uint RW = 2560u, RH = 1440u, RN = RW * RH;
-const float S = 1.5;
 const float NEAR = 0.05;
 
 layout(push_constant) uniform PC
@@ -30,9 +65,19 @@ layout(push_constant) uniform PC
     uint hud_mask; // resolve: bit 0 = the fixed HUD rectangles are not interpolated (/data/ps5-fg-nohudmask turns it
                    //   off); bit 1 = the display buffers are 10-bit (HDR output): see px(); bit 3 = copy mode;
                    //   bit 4 = the boxes are always on (/data/ps5-fg-hudalways; off by default), the
-                   //   minimap's with its full rectangle, and pass 7's minimap / compass check is skipped
+                   //   minimap's with its full rectangle, and pass 7's minimap / compass check is skipped;
+                   //   the UI masks (phase 2) use bits 9..11 (5..8 are other PRs': #107, #75): bit 9 = the exact
+                   //   masks, bit 10 = their debug tint, bit 11 = HDR output (pass 7's self-check), bit 12 = UI that moves with
+                   //   the world is moved (PASS 11; /data/ps5-fg-nouimotion turns it off); bit 15 = #153's HUD
+                   //   rules (ARC_HUD, FSR3 only); bit 16 = TEST 5J's shadow edge (on), bit 17 = no r18, bit 18 = no still-pixel
+                   //   mean, bit 19 = no fill_fix, bit 20 = no r17 temporal check (the resolve)
     uint stale;  // snap: bit 0 = the game sent no new motion lately (a menu: its upscaler does not run) -> tag STALE;
                  //       bit 1 = this frame starts a camera cut (the game reset its upscaler's history) -> tag CUT
+    uint rw;     // the render size of the slot this pass reads (pass 0: the one it writes), at most RW x RH;
+    uint rh;     //   pyramid passes: the finer level's size (the coarser one is half, rounded up)
+    float s;     // 3840 / rw: render pixels -> 4K output pixels
+    float vib;   // pass 9's restore (v0.9): the sharpening pass's colour grade (post_rcas.comp apply_color, SDR), or 0
+    float con;
 } pc;
 
 uint slot_of(uint frame) { return frame % 3u; }
@@ -41,23 +86,90 @@ const uint STALE = 0x80000000u;
 /* a slot whose frame starts a camera cut (HANDOFF item 55): tagged frame | CUT. Only B's tag is tested for it: the motion
  * from the frame before the cut to the cut frame is meaningless; the block after (A = the cut frame) is ordinary. */
 const uint CUT = 0x40000000u;
+/* the tags buffer (256 words): 0..15 upstream layout (0..2 snap slots, 3 HUD check, 4..8 HUD votes, 9 MOTION NaN/Inf,
+ * 10 FSR3 NaN/Inf, 11 too-long MVs, 12..14 FSR3 frame tags / 13 Guard dref, 15 HUD hold counters); 16.. ours:
+ *   16..18 UI mask slot frame tags, 19 PASS 11 size diag, 20 PASS 11 last frame diag, 21 self-check stamp,
+ *   24..26 3-slot MV-corruption counters (PASS 0 / fi_mv_prep -> PASS 6 / fi_resolve / CPU telemetry),
+ *   32..63 self-check counts (32 invocations), 64..223 self-check brightness sums (5 floats x 32),
+ *   240..243 the block the resolves and hole checks last ran for. */
+#define TAGS 256
+const uint OW = 3840u, OH = 2160u, MW = OW / 32u, MN = MW * OH;
+const uint UIM_TAG = 16u, UIS_STAMP = 21u, MVC_TAG = 224u, UIS_TAG = 32u;
+const uint TAG_SEEN = 240u; /* 240..243: the block the resolves (240, 241) and hole checks (242, 243) last ran for */
+const uint SAMP_OFF = 6u * MN, UIS_STAT = 64u;
+/* the self-check's grid point i (0..4095): 64 columns 60 px apart from x 30, 64 rows 33 px apart from y 16 */
+ivec2 grid_pt(uint i) { return ivec2(int(i % 64u) * 60 + 30, int(i / 64u) * 33 + 16); }
+/* UI motion (2026-12-02, PASS 11), after the colour samples: per 32x32 tile of the screen (120 x 68) its motion since A
+ * (half2, 4K px: B's place minus A's) and state; then three lists of up to TL_K tiles for each tile - for the block's
+ * two times, the MOVING tiles whose pixels land on it then; and the MOVING tiles whose pixels were on it in A. Tags:
+ * 22 the block PASS 11 last ran for, 23 list overflows, 24 MOVING tiles, 25 tiles with UI (counters, CPU-zeroed). */
+const uint TX = 120u, TY = 68u, TN = TX * TY, TM_OFF = SAMP_OFF + 3u * 4096u, TL_OFF = TM_OFF + 2u * TN, TL_K = 8u;
+const uint UIMO_TAG = 22u, TL_NONE = 0xffffffffu, TS_NONE = 0u, TS_STILL = 1u, TS_MOVING = 2u, TS_UNSURE = 3u;
+uint tile_of(ivec2 q)
+{
+    return (q.x < 0 || q.y < 0 || q.x >= int(OW) || q.y >= int(OH)) ? TL_NONE : uint(q.y >> 5) * TX + uint(q.x >> 5);
+}
 
 #if PASS == 0 // ---------------- snap: the live motion + depth (frame j+1's) into slot j+1 ----------------
 layout(set = 0, binding = 0) uniform texture2D motion_tex;
 layout(set = 0, binding = 1) uniform texture2D depth_tex;
 layout(std430, set = 0, binding = 2) writeonly buffer Snap { uvec2 px[]; } snap;
-layout(std430, set = 0, binding = 3) buffer Tags { uint tag[16]; } tags;
+layout(std430, set = 0, binding = 3) buffer Tags { uint tag[TAGS]; } tags;
+/* NaN / Inf in the game's motion target become the game's own no-motion value (-10000, -10000: what it writes for the
+ * sky), so they take the same path as main's no-motion pixels (out of the frame: the nearer real frame) and no NaN
+ * reaches the dilation or the pyramid; counted in tags.tag[9]. Finite vectors stay as the game wrote them, as on main:
+ * the ones longer than the render is wide (the sky's marker among them) are only counted, in tags.tag[11] (shared with
+ * FSR3's motion prep: one generator runs at a time). The tag map is in mvfg.inc, next to g_fg_tags. */
+const vec2 NO_MOTION = vec2(-10000.0);
+shared uint s_bad, s_long;
+bool bad_float(float x) { return (floatBitsToUint(x) & 0x7f800000u) == 0x7f800000u; } // NaN or Inf
 void main()
 {
     const uvec2 o = gl_GlobalInvocationID.xy;
-    if (o.x >= RW || o.y >= RH)
+    /* pc.stale bit 2: tag only. The motion and depth of frame seq+1 were already copied by the early snapshot, a
+     * block of this same pass put into the game's own command stream right before its PSSR dispatch (mvfg.inc) - at
+     * the frame's end the game may have reused the motion image (with the base console's graphics configuration on a
+     * Pro it does: what was read here was noise, 2026-12-02). Only the tag's flags are left to do: a menu (STALE),
+     * or a camera cut on a frame whose early snapshot did run. */
+    if ((pc.stale & 4u) != 0u)
+    {
+        if (o.x == 0u && o.y == 0u)
+        {
+            const uint slot = slot_of(pc.seq + 1u);
+            if ((pc.stale & 1u) != 0u)
+                tags.tag[slot] = (pc.seq + 1u) | STALE;
+            else if ((pc.stale & 2u) != 0u && tags.tag[slot] == pc.seq + 1u)
+                tags.tag[slot] = (pc.seq + 1u) | CUT;
+        }
         return;
-    const vec2 mv = texelFetch(motion_tex, ivec2(o), 0).xy;
-    const float d = texelFetch(depth_tex, ivec2(o), 0).x;
-    const uint slot = slot_of(pc.seq + 1u);
-    snap.px[slot * RN + o.y * RW + o.x] = uvec2(packHalf2x16(mv), floatBitsToUint(d));
-    if (o.x == 0u && o.y == 0u)
-        tags.tag[slot] = (pc.seq + 1u) | ((pc.stale & 1u) != 0u ? STALE : ((pc.stale & 2u) != 0u ? CUT : 0u));
+    }
+    if (gl_LocalInvocationIndex == 0u)
+    {
+        s_bad = 0u;
+        s_long = 0u;
+    }
+    barrier();
+    if (o.x < pc.rw && o.y < pc.rh)
+    {
+        vec2 mv = texelFetch(motion_tex, ivec2(o), 0).xy;
+        if (bad_float(mv.x) || bad_float(mv.y))
+        {
+            mv = NO_MOTION;
+            atomicAdd(s_bad, 1u);
+        }
+        else if (dot(mv, mv) > float(pc.rw) * float(pc.rw))
+            atomicAdd(s_long, 1u);
+        const float d = texelFetch(depth_tex, ivec2(o), 0).x;
+        const uint slot = slot_of(pc.seq + 1u);
+        snap.px[slot * RN + o.y * RW + o.x] = uvec2(packHalf2x16(mv), floatBitsToUint(d));
+        if (o.x == 0u && o.y == 0u)
+            tags.tag[slot] = (pc.seq + 1u) | ((pc.stale & 1u) != 0u ? STALE : ((pc.stale & 2u) != 0u ? CUT : 0u));
+    }
+    barrier();
+    if (gl_LocalInvocationIndex == 0u && s_bad != 0u)
+        atomicAdd(tags.tag[9], s_bad);
+    if (gl_LocalInvocationIndex == 0u && s_long != 0u)
+        atomicAdd(tags.tag[11], s_long);
 }
 #elif PASS == 1 // ---------------- prep: dilate frame j's motion by nearest depth; clear keys + level 0 ----------------
 layout(std430, set = 0, binding = 0) readonly buffer Snap { uvec2 px[]; } snap;
@@ -68,7 +180,7 @@ layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D lvl0b;
 void main()
 {
     const ivec2 o = ivec2(gl_GlobalInvocationID.xy);
-    if (o.x >= int(RW) || o.y >= int(RH))
+    if (o.x >= int(pc.rw) || o.y >= int(pc.rh))
         return;
     const uint base = slot_of(pc.seq) * RN;
     float bd = -1.0;
@@ -76,7 +188,7 @@ void main()
     for (int dy = -1; dy <= 1; ++dy)
         for (int dx = -1; dx <= 1; ++dx)
         {
-            const ivec2 q = clamp(o + ivec2(dx, dy), ivec2(0), ivec2(RW - 1u, RH - 1u));
+            const ivec2 q = clamp(o + ivec2(dx, dy), ivec2(0), ivec2(pc.rw - 1u, pc.rh - 1u));
             const uvec2 w = snap.px[base + uint(q.y) * RW + uint(q.x)];
             const float d = uintBitsToFloat(w.y);
             if (d > bd)
@@ -105,7 +217,7 @@ void splat(uint which, vec2 pos, uint key, vec4 v)
     for (int j = 0; j < 4; ++j)
     {
         const ivec2 q = f + ivec2(j & 1, j >> 1);
-        if (q.x < 0 || q.y < 0 || q.x >= int(RW) || q.y >= int(RH))
+        if (q.x < 0 || q.y < 0 || q.x >= int(pc.rw) || q.y >= int(pc.rh))
             continue;
         const uint i = which * RN + uint(q.y) * RW + uint(q.x);
 #if PASS == 2
@@ -124,7 +236,7 @@ void splat(uint which, vec2 pos, uint key, vec4 v)
 void main()
 {
     const ivec2 o = ivec2(gl_GlobalInvocationID.xy);
-    if (o.x >= int(RW) || o.y >= int(RH))
+    if (o.x >= int(pc.rw) || o.y >= int(pc.rh))
         return;
     const vec4 v = imageLoad(dil, o);
     const uint key = floatBitsToUint(max(v.z, 0.0)) + 1u; // reversed-Z: larger = nearer; +1 so the sky (0) still counts
@@ -139,7 +251,7 @@ layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dst;
 void main()
 {
     const ivec2 o = ivec2(gl_GlobalInvocationID.xy);
-    const ivec2 dsz = imageSize(dst), ssz = imageSize(src);
+    const ivec2 ssz = ivec2(pc.rw, pc.rh), dsz = (ssz + 1) / 2; // the live part of the two levels
     if (o.x >= dsz.x || o.y >= dsz.y)
         return;
     vec4 best = vec4(0.0);
@@ -164,22 +276,76 @@ layout(set = 0, binding = 1, rgba16f) uniform readonly image2D parent;
 void main()
 {
     const ivec2 o = ivec2(gl_GlobalInvocationID.xy);
-    const ivec2 sz = imageSize(fine);
+    const ivec2 sz = ivec2(pc.rw, pc.rh); // the live part of this level
     if (o.x >= sz.x || o.y >= sz.y)
         return;
     if (imageLoad(fine, o).w > 0.5)
         return;
+    /* At full resolution, the surface that borders the hole (PR #123 by emoose, 2026-12-01; r15). A hole beside a moving character is
+     * background B cannot see, and its motion is that of the background right next to it. The farthest cell around
+     * (build 25, below) is often something much farther - the sky past the character's head, the far side of the
+     * street - which moves faster on screen in a turn: A was then sampled too far out, its depth no longer matched
+     * the hole's, and with B a hole too the two samples were blended, B's through the character: a see-through double
+     * of him beside himself on every turn (base PS5, 13.60, HDR, 60 Hz). Here: the first texel of this level in each of
+     * 8 directions, out to 64. Some clearly farther than the nearest of them: the hole is uncovered background - the
+     * nearest of those farther ones (the wall behind the character, not the sky). All about as far: a crack inside one
+     * surface - the closest of them. None within reach: the farthest cell around, as below. Only the scatter's own
+     * texels count (w 1.0): the holes this pass fills are written with w 0.75, so one filled at the same moment by
+     * another invocation never decides. */
+    if (imageSize(fine).x == int(RW) && (pc.hud_mask & 64u) == 0u) /* level 0 (allocated at RW) */ /* bit 6: a cost switch (mvfg.inc) */
+    {
+        const int OFFS[12] = int[12](1, 2, 3, 4, 6, 8, 11, 16, 22, 32, 45, 64);
+        vec4 hit[8];
+        float hm[8];
+        int hd[8];
+        float zmin = 1e30;
+        int n = 0;
+        for (int k = 0; k < 8; ++k)
+        {
+            const ivec2 dir = ivec2(k == 0 || k == 4 || k == 5 ? 1 : (k == 1 || k == 6 || k == 7 ? -1 : 0),
+                                    k == 2 || k == 4 || k == 6 ? 1 : (k == 3 || k == 5 || k == 7 ? -1 : 0));
+            for (int s = 0; s < 12; ++s)
+            {
+                const ivec2 q = o + dir * OFFS[s];
+                if (q.x < 0 || q.y < 0 || q.x >= sz.x || q.y >= sz.y)
+                    break;
+                const vec4 v = imageLoad(fine, q);
+                if (v.w > 0.9)
+                {
+                    hit[n] = v;
+                    hm[n] = v.z > 0.0 ? NEAR / v.z : 1e5; /* metres */
+                    hd[n] = OFFS[s];
+                    zmin = min(zmin, hm[n]);
+                    n++;
+                    break;
+                }
+            }
+        }
+        if (n > 0)
+        {
+            int pick = -1;
+            for (int i = 0; i < n; ++i) /* the nearest of the clearly farther ones */
+                if (hm[i] > zmin * 1.15 + 0.2 && (pick < 0 || hm[i] < hm[pick]))
+                    pick = i;
+            if (pick < 0)
+                for (int i = 0; i < n; ++i) /* one surface all round: the closest */
+                    if (pick < 0 || hd[i] < hd[pick])
+                        pick = i;
+            imageStore(fine, o, vec4(hit[pick].xyz, 0.75));
+            return;
+        }
+    }
     /* build 25: the farthest valid cell among the parent and its 8 neighbours, not the parent alone. A hole is
      * background that B hides; right beside a silhouette its parent cell holds only the occluder (the one valid
      * child), so the hole got the occluder's motion and the scene stuck to the character for a frame, in blocks
      * further out (real frames, 11.60, 204 px/frame: the band beside the character matched A unwarped). The cells
      * around the parent were filled a level earlier and reach across the band to the background. */
-    const ivec2 psz = imageSize(parent), pc0 = min(o / 2, psz - 1);
+    const ivec2 psz = (sz + 1) / 2, pc0 = min(o / 2, psz - 1);
     /* 2026-12-02: at level 0, a hole whose own 2x2 cell holds a texel that was scattered there (w 1; a cell this
      * pass filled is stored with 0.75) is a crack one texel wide inside a surface - between two splats, between hair
      * strands. That surface's motion, not the farthest around: with the background's, thin streaks of the door
      * behind the player ran across her face next to her hair (13.00 captures, once holes took frame A alone). */
-    if (sz.x == int(RW))
+    if (imageSize(fine).x == int(RW)) /* level 0 (allocated at RW; its live part is pc.rw) */
     {
         const vec4 own = imageLoad(parent, pc0);
         if (own.w > 0.9)
@@ -204,7 +370,62 @@ void main()
             }
         }
     if (best.w > 0.5)
-        imageStore(fine, o, vec4(best.xyz, 0.75));
+        imageStore(fine, o, vec4(best.xyz, 0.75)); /* filled, not one of the scatter's texels (the test above) */
+}
+#elif PASS == 10 // ---------------- hole motion check: a hole A does not show with its filled motion looks further ----------------
+/* After the pyramid fill, per generated frame. A hole is something B hides, so it must be visible in A - but beside
+ * a silhouette the fill often hands it the occluder's motion (or the wrong layer's), and with that motion A shows the
+ * occluder there: visible in neither frame, so the resolve blended the two - a see-through copy of the character or
+ * the car beside itself in a fast pan (the "aura", 11.60, 230 px/frame). Such a hole takes instead the motion of the
+ * farthest texel among 16 taps (12, 24, 48 and 96 texels left, right, up, down) with which A does show the point.
+ * Offline on five calibration sets (frame k from k-1 and k+1): pixels visible in neither frame 3.0-4.8 % -> 0.7-1.6 %,
+ * the error on the changed pixels 12.8-20.2 -> 4.7-15.7, the whole frame's lower on all five. */
+layout(set = 0, binding = 0, rgba16f) uniform image2D lvl0;
+layout(std430, set = 0, binding = 1) readonly buffer Keys { uint k[]; } keys;
+layout(std430, set = 0, binding = 2) readonly buffer Snap { uvec2 px[]; } snap;
+layout(std430, set = 0, binding = 3) buffer Tags { uint tag[TAGS]; } tags;
+float metres(float d) { return d > 0.0 ? NEAR / d : 1e5; }
+bool a_shows(ivec2 o, vec4 v, uint base)
+{
+    const ivec2 ra = clamp(ivec2(vec2(o) + 0.5 + pc.t * v.xy), ivec2(0), ivec2(pc.rw - 1u, pc.rh - 1u));
+    const float zA = metres(uintBitsToFloat(snap.px[base + uint(ra.y) * RW + uint(ra.x)].y)), zP = metres(v.z);
+    return zA > zP * 0.97 - 0.05 && zA < zP * 1.3 + 1.0;
+}
+void main()
+{
+    const ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (o.x >= int(pc.rw) || o.y >= int(pc.rh))
+        return;
+    /* a store to the tags, so the compiler reads them through the vector cache: from a buffer the shader never writes
+     * it may use the scalar cache, which can still hold the tags from before this block's snapshot wrote them (the
+     * sharpening pass reads the same buffer first) */
+    if (o.x == 0 && o.y == 0)
+        tags.tag[TAG_SEEN + 2u + (pc.half_ & 1u)] = pc.seq;
+    if (keys.k[pc.half_ * RN + uint(o.y) * RW + uint(o.x)] != 0u)
+        return; /* not a hole */
+    const uint prev = pc.seq - 1u;
+    if ((tags.tag[slot_of(prev)] & ~CUT) != prev || tags.tag[slot_of(pc.seq)] != pc.seq)
+        return; /* no depth for A, or a frame the resolve does not warp */
+    const uint base = slot_of(prev) * RN;
+    const vec4 v = imageLoad(lvl0, o);
+    if (v.w < 0.5 || a_shows(o, v, base))
+        return;
+    vec4 best = vec4(0.0);
+    float bz = 1e30;
+    for (int k = 0; k < 16; ++k)
+    {
+        const int r = 12 << (k >> 2);
+        const ivec2 q = clamp(o + ivec2((k & 3) == 0 ? r : ((k & 3) == 1 ? -r : 0), (k & 3) == 2 ? r : ((k & 3) == 3 ? -r : 0)),
+                              ivec2(0), ivec2(pc.rw - 1u, pc.rh - 1u));
+        const vec4 w = imageLoad(lvl0, q);
+        if (w.w > 0.5 && w.z < bz && a_shows(o, w, base))
+        {
+            bz = w.z;
+            best = w;
+        }
+    }
+    if (best.w > 0.5)
+        imageStore(lvl0, o, vec4(best.xyz, 1.0));
 }
 #elif PASS == 6 || PASS == 7 // ---------------- resolve: the generated frame at time t, at 4K (7: its HUD check) -------
 layout(set = 0, binding = 0) uniform sampler2D frameA; // frame j-1 (t = 0)
@@ -212,13 +433,45 @@ layout(set = 0, binding = 1) uniform sampler2D frameB; // frame j   (t = 1)
 layout(set = 0, binding = 2, rgba16f) uniform readonly image2D lvl0; // motion at time t, holes filled
 layout(std430, set = 0, binding = 3) readonly buffer Keys { uint k[]; } keys;
 layout(std430, set = 0, binding = 4) readonly buffer Snap { uvec2 px[]; } snap;
-#if PASS == 7
-layout(std430, set = 0, binding = 5) buffer Tags { uint tag[16]; } tags;
-#else
-layout(std430, set = 0, binding = 5) readonly buffer Tags { uint tag[16]; } tags;
-#endif
+layout(std430, set = 0, binding = 5) buffer Tags { uint tag[TAGS]; } tags;
 layout(set = 0, binding = 6, rgba8) uniform writeonly image2D outImg;
+layout(std430, set = 0, binding = 7) readonly buffer Masks { uint w[]; } masks; // the UI masks (PASS 11)
 float metres(float d) { return d > 0.0 ? NEAR / d : 1e5; }
+/* the largest channel, and the per-channel difference of two colours - functions because the resolve writes them out
+ * dozens of times and has to stay within what the console's shader compiler takes */
+float mx3(vec3 v) { return max(v.r, max(v.g, v.b)); }
+vec3 ad3(vec4 a, vec4 b) { return abs(a.rgb - b.rgb); }
+/* a frame's depth (its ring slot) at a render texel */
+float depth_at(uint frame, ivec2 r)
+{
+    r = clamp(r, ivec2(0), ivec2(pc.rw - 1u, pc.rh - 1u));
+    return uintBitsToFloat(snap.px[slot_of(frame) * RN + uint(r.y) * RW + uint(r.x)].y);
+}
+/* a frame's own vector (its ring slot) at a 4K position, in 4K px */
+vec2 own4k(uint frame, vec2 x)
+{
+    const ivec2 r = clamp(ivec2(x / pc.s), ivec2(0), ivec2(pc.rw - 1u, pc.rh - 1u));
+    return unpackHalf2x16(snap.px[slot_of(frame) * RN + uint(r.y) * RW + uint(r.x)].x) * pc.s;
+}
+/* is q UI in `frame`'s mask? (its slot must hold that frame: the caller checks the tags) */
+bool uim(uint frame, ivec2 q)
+{
+    q = clamp(q, ivec2(0), ivec2(int(OW) - 1, int(OH) - 1));
+    return ((masks.w[slot_of(frame) * 2u * MN + uint(q.y) * MW + uint(q.x >> 5)] >> uint(q.x & 31)) & 1u) != 0u;
+}
+/* is q opaque UI in `frame`'s mask (plane 1)? */
+bool uim_opaque(uint frame, ivec2 q)
+{
+    q = clamp(q, ivec2(0), ivec2(int(OW) - 1, int(OH) - 1));
+    return ((masks.w[(slot_of(frame) * 2u + 1u) * MN + uint(q.y) * MW + uint(q.x >> 5)] >> uint(q.x & 31)) & 1u) != 0u;
+}
+/* any of the four texels a bilinear sample at q reads */
+bool uim_at(uint frame, vec2 q)
+{
+    const ivec2 i = ivec2(floor(q - 0.5));
+    return uim(frame, i) || uim(frame, i + ivec2(1, 0)) || uim(frame, i + ivec2(0, 1)) || uim(frame, i + ivec2(1, 1));
+}
+bool masks_for(uint frame) { return tags.tag[UIM_TAG + slot_of(frame)] == frame; }
 /* HDR output: the game's display buffers are then 2:10:10:10 packed words, not four bytes. The frame images stay
  * R8G8B8A8 (the same 32 bits a pixel; the driver takes no 10-bit storage image), so the shader unpacks them itself:
  * the four bytes back into the word, its three 10-bit channels, the 2-bit alpha. Colours are kept in "8-bit units"
@@ -235,20 +488,7 @@ vec4 px(vec4 b)
     return vec4(float(w & 1023u), float((w >> 10) & 1023u), float((w >> 20) & 1023u), float(w >> 30) * 4.0) * 0.25;
 }
 vec4 fetch(sampler2D s, ivec2 q) { return px(texelFetch(s, q, 0)); }
-/* q is HUD in both real frames: the compass bar while it is up, or inside the extra HUD areas and the same in A and B
- * (the HUD stays put while the world moves). Same areas and threshold as the resolve's rule. */
-bool on_hud(ivec2 q, ivec2 osz, bool compass_up)
-{
-    q = clamp(q, ivec2(0), osz - 1);
-    /* the compass bar while pass 7 sees it (the minimap has its own panel test in the resolve) */
-    if (compass_up && q.x >= 1320 && q.x < 2520 && q.y >= 30 && q.y < 170)
-        return true;
-    /* build 15: the areas tested per pixel here (the same in A and B within 24 -> HUD) are gone. On a soft, blurred
-     * background nearly every pixel passed, so the world beside the money and the bars lost its samples and came
-     * out as unwarped patches with speckles (owner 2026-11-30, daylight captures). The elements' boxes (pass 7:
-     * while they are up) are exact and enough - offline on those captures: the world clean, the HUD whole. */
-    return false;
-}
+#if MVFG_HDR_STILL_EDGE
 /* build 26: is q on a piece of UI - any UI, known to this file or not? Its own pixel is the same in A and B, and among
  * it and eight taps around it (4 and 12 px left, right, up, down) that are also the same in A and B, two clearly
  * differ: a still edge. An overlay stays put with its outlines; the world under a moving camera has no still edges,
@@ -258,7 +498,7 @@ bool still_edge(ivec2 q, ivec2 osz)
 {
     q = clamp(q, ivec2(0), osz - 1);
     const vec3 b0 = fetch(frameB, q).rgb, d0 = abs(fetch(frameA, q).rgb - b0);
-    if (max(d0.r, max(d0.g, d0.b)) >= 4.0)
+    if (mx3(d0) >= 4.0)
         return false;
     vec3 lo = b0, hi = b0;
     for (int k = 0; k < 8; ++k)
@@ -267,14 +507,62 @@ bool still_edge(ivec2 q, ivec2 osz)
         const ivec2 t = clamp(q + ivec2((k & 3) == 0 ? r : ((k & 3) == 1 ? -r : 0), (k & 3) == 2 ? r : ((k & 3) == 3 ? -r : 0)),
                               ivec2(0), osz - 1);
         const vec3 b = fetch(frameB, t).rgb, d = abs(fetch(frameA, t).rgb - b);
-        if (max(d.r, max(d.g, d.b)) < 4.0)
+        if (mx3(d) < 4.0)
         {
             lo = min(lo, b);
             hi = max(hi, b);
         }
     }
     const vec3 span = hi - lo;
-    return max(span.r, max(span.g, span.b)) > 40.0;
+    return mx3(span) > 40.0;
+}
+#endif
+/* the alpha from which a pixel counts as marked UI. r12: 215, was 220. Some of the icons on the minimap's rim are drawn
+ * at 85 % - alpha 217 on a quarter of their pixels (measured on real frames, 11.60) - so those pixels were not UI to
+ * any rule here and came out in pieces while the rest of the same icon was held. The world's own values are 0, 85 and
+ * 170; between 215 and 219 lie 0.05 % of a frame's pixels. */
+const float UI_A = 215.0;
+const ivec2 DIRS[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, 1), ivec2(0, -1));
+/* p is UI with structure: one of sixteen taps around it (4, 10, 16 and 22 px left, right, up and down) also carries
+ * the UI mark in both frames, stays the same, and clearly differs from p in colour - text against its outline, an icon
+ * in its disc, a bar against its frame. An overexposed sky or wall carries the mark too (alpha 255) but is flat, and
+ * what crosses it (a pole, a trunk, a wire) is not marked and does not stay put.
+ * r10: sixteen taps, not four at 8 px (r3 cut the eight of r1 to four for the pass's size; a loop's length costs no
+ * size). With four, only 75-78 % of the money's still pixels, 42 % of the bars' and 56-69 % of the compass's counted
+ * as UI, and the rest let the world through whenever both warped samples were world: digits and icons came out in
+ * pieces in fast pans (owner, 11.60, r9: the minimap in fast pans, the money in fast vertical ones). With sixteen:
+ * 95-97 %, 93-94 %, 73-98 % on four captured sets, and 0.0-0.3 % of a flat sky. */
+/* 2026-12-02: the mark, exactly. A world texel's alpha is 0, 85 or 170; anything else was touched by the UI (or is a
+ * blown-out surface, 255). A filtered read mixes four texels, so its alpha says little: one UI texel among three of
+ * the world gives a moderate value, below any threshold set for "UI" - and such samples carried a part of a digit or
+ * of an icon's ring into the scene beside the money (console captures, diagonal pan, 121 px a frame: a comma shown
+ * as a semicolon, arcs beside the icons). off_level: a filtered alpha that is not (nearly) one of the world's three;
+ * touched_at: one of the four texels under a filtered read at q carries a value the world does not. */
+bool tch(float a) { return a > 0.5 && abs(a - 85.0) > 0.5 && abs(a - 170.0) > 0.5; }
+bool off_level(float a) { return a > 2.0 && abs(a - 85.0) > 2.0 && abs(a - 170.0) > 2.0; }
+bool touched_at(sampler2D s, vec2 q, ivec2 osz)
+{
+    const ivec2 i = ivec2(floor(q - 0.5));
+    bool t = false;
+    for (int k = 0; k < 4; ++k)
+        t = t || tch(texelFetch(s, clamp(i + ivec2(k & 1, k >> 1), ivec2(0), osz - 1), 0).a * 255.0);
+    return t;
+}
+bool ui_edge_px(ivec2 q, ivec2 osz)
+{
+    q = clamp(q, ivec2(0), osz - 1);
+    const vec3 b0 = fetch(frameB, q).rgb;
+    bool found = false;
+    for (int k = 0; k < 16; ++k)
+    {
+        const ivec2 t = clamp(q + DIRS[k & 3] * (4 + 6 * (k >> 2)), ivec2(0), osz - 1);
+        const vec4 a = fetch(frameA, t), b = fetch(frameB, t);
+        const vec3 d = ad3(a, b), c = abs(b.rgb - b0);
+        /* no return from inside the loop: the console's shader compiler died on that form (the game closed while
+         * compiling this pass) */
+        found = found || (a.a >= UI_A && b.a >= UI_A && mx3(d) < 24.0 && mx3(c) > 40.0);
+    }
+    return found;
 }
 /* build 27: the game's own mark for its UI. In its 8-bit display buffer the alpha of a world pixel is 0, 85 or 170 -
  * or 255 on overexposed surfaces - and everything it draws as UI is 255: text with its outlines, icon discs, panels,
@@ -287,11 +575,11 @@ bool ui_px(sampler2D own, sampler2D other, ivec2 q, ivec2 osz)
 {
     q = clamp(q, ivec2(0), osz - 1);
     const vec4 a = fetch(own, q);
-    if (a.a < 220.0)
+    if (a.a < UI_A)
         return false;
     const vec4 b = fetch(other, q);
-    const vec3 d = abs(a.rgb - b.rgb);
-    return b.a >= 220.0 && max(d.r, max(d.g, d.b)) < 64.0;
+    const vec3 d = ad3(a, b);
+    return b.a >= UI_A && mx3(d) < 64.0;
 }
 /* any of the four texels a bilinear sample of `own` at q reads */
 bool ui_at(sampler2D own, sampler2D other, vec2 q, ivec2 osz)
@@ -381,13 +669,28 @@ vec4 bytes(vec3 c, float a)
  * grey test was for dark asphalt at night), so the scene just outside each point (11 pixels out) must be seen moving
  * too: rim still while the world around it moves = up; few rim votes = down; anything else (a still or plain scene)
  * keeps the last answer. */
+/* #153 (Arctco) HUD rules, bit 15: set only by fsr3.inc for FSR3's pass 7 (owner: Arctco's FSR3 work must not touch
+ * MOTION) - the PQ -> SDR remap of the HUD tests in HDR, the phone box's 40 / 16 votes and 12-block hold, and holds
+ * that latch only while the centre of the screen moves. MOTION's pass 7 keeps main's rules. */
+const uint ARC_HUD = 32768u;
+vec3 hud_rgb(sampler2D s, ivec2 q)
+{
+    const vec3 v = fetch(s, q).rgb;
+    if ((pc.hud_mask & 2048u) == 0u || (pc.hud_mask & ARC_HUD) == 0u)
+        return v;
+    /* ST.2084 PQ (0..255 where 203-nit SDR white = ~148) -> SDR-equivalent 0..255 so HDR HUD edges match SDR tests */
+    const vec3 p = pow(clamp(v * (1.0 / 255.0), vec3(0.0), vec3(1.0)), vec3(0.0126833135));
+    const vec3 lin = pow(max(p - vec3(0.8359375), vec3(0.0)) / max(vec3(18.8515625) - vec3(18.6875) * p, vec3(1e-6)),
+                         vec3(6.2773946));
+    return pow(clamp(lin * (10000.0 / 203.0), vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2)) * 255.0;
+}
 bool rim_px(ivec2 q, ivec2 in_)
 {
-    const vec3 a = fetch(frameA, q).rgb, b = fetch(frameB, q).rgb;
+    const vec3 a = hud_rgb(frameA, q), b = hud_rgb(frameB, q);
     const vec3 d = abs(a - b);
-    const float lo = min(b.r, min(b.g, b.b)), hi = max(b.r, max(b.g, b.b));
-    const vec3 i = fetch(frameB, in_).rgb;
-    return max(d.r, max(d.g, d.b)) < 6.0 && lo > 80.0 && hi - lo < 12.0 &&
+    const float lo = min(b.r, min(b.g, b.b)), hi = mx3(b);
+    const vec3 i = hud_rgb(frameB, in_);
+    return mx3(d) < 6.0 && lo > 80.0 && hi - lo < 12.0 &&
            (b.r + b.g + b.b) - (i.r + i.g + i.b) >= 12.0;
 }
 /* build 9 (11.60 session, 4K captures 3466-3468 / 3926-3928 / 4274-4276, PS5 Pro SDR): there the panel is
@@ -396,15 +699,15 @@ bool rim_px(ivec2 q, ivec2 in_)
  * and 4 in, in A and in B (offline: 22..26 of 26 points with the minimap up, 0..3 with it off or 40 px off the rim). */
 bool step_in(sampler2D s, ivec2 q, ivec2 o)
 {
-    const vec3 r = fetch(s, q).rgb;
-    const vec3 a = abs(r - fetch(s, q - o).rgb), b = abs(r - fetch(s, q + o).rgb);
+    const vec3 r = hud_rgb(s, q);
+    const vec3 a = abs(r - hud_rgb(s, q - o)), b = abs(r - hud_rgb(s, q + o));
     return a.r + a.g + a.b >= 18.0 && b.r + b.g + b.b >= 18.0;
 }
 bool rim_step(ivec2 q, ivec2 o) { return step_in(frameA, q, o) && step_in(frameB, q, o); }
 bool moving_px(ivec2 q)
 {
-    const vec3 d = abs(fetch(frameA, q).rgb - fetch(frameB, q).rgb);
-    return max(d.r, max(d.g, d.b)) >= 6.0;
+    const vec3 d = abs(hud_rgb(frameA, q) - hud_rgb(frameB, q));
+    return mx3(d) >= 6.0;
 }
 /* on the minimap panel's rounded rectangle, grown by `grow` pixels */
 bool on_minimap(vec2 q, float grow)
@@ -417,7 +720,6 @@ bool on_minimap(vec2 q, float grow)
  * four points one flat grey clearly brighter - a signature no scene draws there. A radius scan, not single ring
  * points (owner 2026-11-29: the compass box never came on with single points, a pixel off the ring reads 74-123).
  * Fill points off the arrow inside, in case it turns. */
-const ivec2 DIRS[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, 1), ivec2(0, -1));
 const ivec2 FILL[4] = ivec2[4](ivec2(1908, 70), ivec2(1932, 70), ivec2(1920, 84), ivec2(1920, 56));
 bool compass_in(sampler2D s)
 {
@@ -427,13 +729,13 @@ bool compass_in(sampler2D s)
         float dark = 1e9;
         for (int i = 15; i <= 20; ++i)
         {
-            const vec3 v = fetch(s, ivec2(1920, 70) + DIRS[d] * i).rgb;
-            dark = min(dark, max(v.r, max(v.g, v.b)));
+            const vec3 v = hud_rgb(s, ivec2(1920, 70) + DIRS[d] * i);
+            dark = min(dark, mx3(v));
         }
         rmax = max(rmax, dark);
-        const vec3 f = fetch(s, FILL[d]).rgb;
+        const vec3 f = hud_rgb(s, FILL[d]);
         flo = min(flo, min(f.r, min(f.g, f.b)));
-        fhi = max(fhi, max(f.r, max(f.g, f.b)));
+        fhi = max(fhi, mx3(f));
     }
     return rmax < 12.0 && flo > rmax + 25.0 && fhi - flo < 12.0;
 }
@@ -465,11 +767,19 @@ const uint FG_HUD_GROUPS = 128u;
  * ones in the high 16 - one slot per element, so five fit in tags 4..8). The
  * status bars are a thin horizontal health bar in this game: only 4..11 / 1..2 votes with it up (offline, four pairs,
  * 0 / 0 without), so their own lower threshold. */
-bool votes_up(uint e, uint nv, uint nh) { return e == 1u ? (nv >= 4u && nh >= 1u) : (nv >= 6u && nh >= 3u); }
+bool votes_up(uint e, uint nv, uint nh)
+{
+    if (e == 1u)
+        return nv >= 4u && nh >= 1u;
+    if (e == 3u && (pc.hud_mask & ARC_HUD) != 0u)
+        return nv >= 40u && nh >= 16u;
+    return nv >= 6u && nh >= 3u;
+}
 /* the elements stay up for HUD_HOLD blocks after their last vote (tags.tag[15], six bits each, kept by pass 7
  * half_ 0): a damage flash or a pulsing bar changes every pixel for a few frames and no still edge votes - the bars
- * were warped with the world then (capture 17532..17534) */
+ * were warped with the world then (capture 17532..17534). Phone gets a shorter hold (12 blocks). */
 const uint HUD_HOLD = 60u;
+const uint HUD_HOLD_PHONE = 12u;
 bool element_up(uint e, bool fresh)
 {
     const uint v = tags.tag[4u + e];
@@ -485,6 +795,48 @@ bool in_up_box(ivec2 q, bool money, bool bars, bool popup, bool phone, bool noti
 #if PASS == 7
 void main()
 {
+    /* phase 2: the UI masks' self-check (half_ 2, one group of 64; first 32 invocations do the work, 128 points each). */
+    if (pc.half_ == 2u)
+    {
+        const uint li = gl_LocalInvocationIndex;
+        if (li >= 32u)
+            return;
+        const bool have = masks_for(pc.seq);
+        uint nset = 0u, ngood = 0u;
+        /* HDR: the display's alpha is 3 everywhere - no UI mark. Instead the UI layer's brightness and the display's,
+         * at the opaque points, must rise and fall together (the CPU's correlation of these sums; the layer's luma
+         * raised to 0.45 for HDR's PQ curve: offline 0.995+ for the right layer, 0.80 at most for a shifted one) */
+        const float gam = (pc.hud_mask & 2048u) != 0u ? 0.45 : 1.0;
+        float sx = 0.0, sy = 0.0, sxx = 0.0, syy = 0.0, sxy = 0.0;
+        for (uint k = 0u; have && k < 128u; ++k)
+        {
+            const uint i = k * 32u + li;
+            const ivec2 q = ivec2(int(i % 64u) * 60 + 30, int(i / 64u) * 33 + 16);
+            if (uim_opaque(pc.seq, q))
+            {
+                nset++;
+                const vec4 d = fetch(frameB, q);
+                ngood += d.a >= 250.0 ? 1u : 0u;
+                const vec4 s = unpackUnorm4x8(masks.w[SAMP_OFF + slot_of(pc.seq) * 4096u + i]);
+                const float x = 255.0 * pow(clamp(dot(s.rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0), gam);
+                const float y = dot(d.rgb, vec3(0.2126, 0.7152, 0.0722));
+                sx += x;
+                sy += y;
+                sxx += x * x;
+                syy += y * y;
+                sxy += x * y;
+            }
+        }
+        tags.tag[UIS_TAG + li] = have ? ((nset << 16) | ngood) : 0xffffffffu;
+        tags.tag[UIS_STAT + li * 5u + 0u] = floatBitsToUint(sx);
+        tags.tag[UIS_STAT + li * 5u + 1u] = floatBitsToUint(sy);
+        tags.tag[UIS_STAT + li * 5u + 2u] = floatBitsToUint(sxx);
+        tags.tag[UIS_STAT + li * 5u + 3u] = floatBitsToUint(syy);
+        tags.tag[UIS_STAT + li * 5u + 4u] = floatBitsToUint(sxy);
+        if (li == 0u)
+            tags.tag[UIS_STAMP] = pc.seq;
+        return;
+    }
     /* build 21: two dispatches. half_ 1 (the second): the money / bars / popup / phone / notification check below,
      * which adds its votes to tags.tag[4..8]; half_ 0 (the first): one invocation, the minimap and the compass as
      * before, and it zeroes those votes.
@@ -527,7 +879,9 @@ void main()
             {
                 const uint j = i - base;
                 const int x = b.x + 4 + 12 * int(j % nx), y = b.y + 4 + 10 * int(j / nx);
-                const vec3 a0 = fetch(frameA, ivec2(x, y)).rgb, b0 = fetch(frameB, ivec2(x, y)).rgb;
+                const vec4 A0 = fetch(frameA, ivec2(x, y)), B0 = fetch(frameB, ivec2(x, y));
+                const bool arcv = (pc.hud_mask & ARC_HUD) != 0u; /* #153: FSR3's pass 7 only (hud_rgb) */
+                const vec3 a0 = arcv ? hud_rgb(frameA, ivec2(x, y)) : A0.rgb, b0 = arcv ? hud_rgb(frameB, ivec2(x, y)) : B0.rgb;
                 vec3 d = abs(a0 - b0);
                 /* 2026-12-01: or the same edge under a screen-wide tint (a damage flash moves every pixel's value
                  * but not the edge between two of them): the point within 40, the edge's step within 10 */
@@ -538,12 +892,18 @@ void main()
                 for (int k = 0; k < 2; ++k)
                 {
                     const ivec2 q = ivec2(x, y) + (k == 0 ? ivec2(4, 0) : ivec2(0, 4));
-                    const vec3 a1 = fetch(frameA, q).rgb, b1 = fetch(frameB, q).rgb;
+                    const vec4 A1 = fetch(frameA, q), B1 = fetch(frameB, q);
+                    const vec3 a1 = arcv ? hud_rgb(frameA, q) : A1.rgb, b1 = arcv ? hud_rgb(frameB, q) : B1.rgb;
                     d = abs(a1 - b1);
                     const vec3 c = abs(b0 - b1), s = abs((a0 - a1) - (b0 - b1));
                     const bool still = d0 < 8.0 && max(d.r, max(d.g, d.b)) < 8.0;
                     const bool tinted = max(s.r, max(s.g, s.b)) < 10.0;
-                    if ((still || tinted) && max(c.r, max(c.g, c.b)) > 40.0)
+                    /* with 8-bit buffers one of the two points must also carry the game's UI mark in both frames:
+                     * ground with strong texture that hardly moves between two frames (dirt, low plants seen from
+                     * above) gave still edges with the HUD hidden - patches where the money and the minimap would
+                     * be (owner, 11.60) */
+                    const bool mark = hdr() || (A0.a >= UI_A && B0.a >= UI_A) || (A1.a >= UI_A && B1.a >= UI_A);
+                    if (mark && (still || tinted) && max(c.r, max(c.g, c.b)) > 40.0)
                     {
                         if (k == 0)
                             nv++;
@@ -560,18 +920,31 @@ void main()
     }
     if (gl_GlobalInvocationID.x != 0u || gl_GlobalInvocationID.y != 0u)
         return;
-    /* 2026-12-01: the hold counters (tags.tag[15], a byte per element) from the last block's votes, before they go */
+    /* 2026-12-01: the hold counters (tags.tag[15], 6 bits per element) from the last block's votes, before they go.
+     * Gate latching on actual center-screen motion so standing still over textured scenery never latches empty boxes. */
     {
+        const bool arc = (pc.hud_mask & ARC_HUD) != 0u; /* #153's latch gate and phone hold: FSR3 only */
+        uint moved = 0u;
+        for (int gy = 0; arc && gy < 4; ++gy)
+            for (int gx = 0; gx < 6; ++gx)
+            {
+                const ivec2 sp = ivec2(768 + gx * 460, 540 + gy * 360);
+                const vec3 sd = abs(hud_rgb(frameA, sp) - hud_rgb(frameB, sp));
+                if (max(sd.r, max(sd.g, sd.b)) >= 6.0)
+                    moved++;
+            }
+        const bool sceneMoving = !arc || moved >= 4u;
         uint hold = 0u;
         for (uint e = 0u; e < HUD_ELEMENTS; ++e)
         {
             const uint c = (tags.tag[15] >> (6u * e)) & 63u, v = tags.tag[4u + e];
-            const uint n = votes_up(e, v & 0xffffu, v >> 16) ? HUD_HOLD : (c > 0u ? c - 1u : 0u);
+            const uint hmax = (arc && e == 3u) ? HUD_HOLD_PHONE : HUD_HOLD;
+            const uint n = (sceneMoving && votes_up(e, v & 0xffffu, v >> 16)) ? hmax : (c > 0u ? c - 1u : 0u);
             hold |= n << (6u * e);
         }
         tags.tag[15] = hold;
     }
-    for (int i = 4; i < 12; ++i) /* 4..8 the packed votes; 9..11 cleared too (the old layout's) */
+    for (int i = 4; i < 9; ++i) /* 4..8 the packed votes (9 to 11: the motion-vector counts, kept) */
         tags.tag[i] = 0u;
     /* the boxes always on (bit 4, the default): no minimap / compass check - both count as up */
     if ((pc.hud_mask & 16u) != 0u)
@@ -600,7 +973,26 @@ void main()
     const bool last = (old >> HUD_SHIFT) == ((pc.seq - 1u) & HUD_SEQ);
     const bool was_up = last && (old & HUD_MAP) != 0u;
     /* build 9: the see-through rim (steps) needs no moving world around it - a still scene has no rim edges there */
-    const bool map = n >= 13u && (around >= 6u || steps >= 13u) ? true : (n <= 5u ? false : was_up);
+    /* with 8-bit buffers the panel must also carry the game's UI mark: 16 points inside it, alpha 255 in A and in B
+     * (the panel measured 99.3 % at 255; the rim tests alone fired on textured ground with the HUD hidden) */
+    uint inside = 16u;
+    if (!hdr())
+    {
+        inside = 0u;
+        for (int j = 0; j < 4; ++j)
+            for (int i = 0; i < 4; ++i)
+            {
+                const ivec2 q = ivec2(150 + 140 * i, 1830 + 65 * j);
+                inside += (fetch(frameA, q).a >= UI_A && fetch(frameB, q).a >= UI_A) ? 1u : 0u;
+            }
+    }
+    /* r13: with 8-bit buffers the mark alone decides. The rim tests (n, steps, around) look for the panel's edge against
+     * the scene and miss it on bright ground: in daylight captures the minimap was not seen at all, so none of its
+     * rules ran and the icons on its rim were warped with the ground (automatic pan test, 11.60, r9-r12: 519-1839
+     * wrong still pixels there in daylight). Twelve of the sixteen points inside the panel marked in both frames is
+     * something only the panel does there. */
+    const bool map = !hdr() ? inside >= 12u
+                            : (n >= 13u && (around >= 6u || steps >= 13u) ? true : (n <= 5u ? false : was_up));
     const bool compass = compass_in(frameA) || compass_in(frameB);
     uint bits = (map ? HUD_MAP : 0u) | (compass ? HUD_COMPASS : 0u);
     tags.tag[3] = (pc.seq << HUD_SHIFT) | bits;
@@ -611,9 +1003,18 @@ void main()
     /* pass 7's answer for this block (another block's, or none: no boxes). Bit 4 (the default): the minimap and
      * compass boxes always on, as before the check - in a console test the check missed the minimap in SDR and the
      * minimap was warped */
+    /* phase 2: the exact UI masks for A and B (bit 9, and both slots hold their frames): the HUD rules are skipped */
+    const bool exact = (pc.hud_mask & 512u) != 0u && masks_for(pc.seq) && masks_for(pc.seq - 1u);
+    const uint hm = exact ? (pc.hud_mask & ~(1u | 4u | 16u)) : pc.hud_mask;
     const uint hud = tags.tag[3];
-    const bool always = (pc.hud_mask & 17u) == 17u;
-    const bool fresh = (pc.hud_mask & 1u) != 0u && (hud >> HUD_SHIFT) == (pc.seq & HUD_SEQ);
+    const bool always = (hm & 17u) == 17u;
+    /* r14: this block's answer or the block before's. Pass 7 writes the tag and the resolves read it in the same
+     * command buffer, and the first resolve often still read the previous block's: it then counted as "no answer",
+     * the minimap as not up, and none of its rules ran for that generated frame - measured on the console, 11.60:
+     * of the marked pixels on the minimap's rim 37-50 % were shown from the nearer real frame in the first generated
+     * frame and up to 100 % in the second, against 100 % in both with the boxes forced always on. What is on screen
+     * does not change from one block to the next, so the previous answer is as good. */
+    const bool fresh = (hm & 1u) != 0u && ((pc.seq - (hud >> HUD_SHIFT)) & HUD_SEQ) <= 1u;
     const bool map_up = always || (fresh && (hud & HUD_MAP) != 0u);
     const bool compass_up = always || (fresh && (hud & HUD_COMPASS) != 0u);
     /* an element is up with enough still edges in its box, in both directions (pass 7's votes) */
@@ -623,6 +1024,11 @@ void main()
     const ivec2 osz = imageSize(outImg);
     if (p.x >= osz.x || p.y >= osz.y)
         return;
+    /* a store to the tags, so the compiler reads them through the vector cache: from a buffer the shader never writes
+     * it may use the scalar cache, which can still hold the tags from before this block's snapshot wrote them (the
+     * sharpening pass reads the same buffer first) */
+    if (p.x == 0 && p.y == 0)
+        tags.tag[TAG_SEEN + (pc.half_ & 1u)] = pc.seq;
     /* copy mode (bit 3): generation is off, but our display buffers are still presented - keep them valid by writing
      * the real frame through. Never leave one holding an old generated frame. */
     if ((pc.hud_mask & 8u) != 0u)
@@ -646,25 +1052,203 @@ void main()
         return;
     }
     const vec2 fsz = vec2(textureSize(frameA, 0));
-    const ivec2 r = clamp(ivec2(vec2(p) / S), ivec2(0), ivec2(RW - 1u, RH - 1u));
-    const vec4 v = imageLoad(lvl0, r);
-    const vec2 m = v.xy * S;
-    const bool hole = keys.k[pc.half_ * RN + uint(r.y) * RW + uint(r.x)] == 0u;
+    const ivec2 r = clamp(ivec2(vec2(p) / pc.s), ivec2(0), ivec2(pc.rw - 1u, pc.rh - 1u));
+    vec4 v = imageLoad(lvl0, r);
+    bool hole = keys.k[pc.half_ * RN + uint(r.y) * RW + uint(r.x)] == 0u;
     const vec2 c = vec2(p) + 0.5;
+    /* fill_fix, ported from FSR3 (#182 by Arctco, fsr3/fi_resolve.comp fill_fix(); on by default since hadobedo's
+     * base-ps5-test31 / V0.10 TEST 3). MOTION's vectors here: v (the scatter's field at time t, holes filled), and each
+     * frame's own vectors in its snapshot slot - A's (frame j-1) and B's (frame j), render px, x pc.s for 4K.
+     * /data/ps5-fg/switches/motion-nofillfix (hud_mask bit 19) leaves all of it out. */
+    const uint prv = pc.seq - 1u;
+    const bool fillFix = (pc.hud_mask & 524288u) == 0u && (tags.tag[slot_of(prv)] & ~CUT) == prv;
+    bool aOwn = false, exitBand = false;
+    /* exit-band fix (TEST 5O; tester Chris: "the UI seems to peel away the faster I drive" - the seam at the screen's
+     * bottom at speed, along the minimap too). The band (B's sample off the screen) took one vector, the scattered
+     * texel's next to it, but near road moves faster the lower it is (a ground plane: 178 km/h, Pro captures: 472 px
+     * a frame at the seam, ~705 at the screen's bottom), so the band was stretched; and its A samples were thrown out
+     * - the depth test against the seam's depth (the band is nearer), r5 and (2) against this frame's motion while A's
+     * own vectors are the frame before's (perspective: 209 px against 472 there) - so the band showed the nearer real
+     * frame, unwarped, with a seam where it began. Now (exitX): the motion is carried on past the edge with B's own
+     * gradient there (linear: ~9 px off at the bottom instead of ~116), the depth is A's at the sample, and r5 / (2)
+     * compare A's own vector with A's own motion predicted for this content (A's own vector where the seam's content
+     * is in A, carried on with A's own gradient). /data/ps5-fg/switches/noexitfix (hud_mask bit 21) leaves it out. */
+    bool exitX = false;
+    vec2 mAx = vec2(0.0); /* exitX: A's own vector predicted for this content, 4K px */
+    if (fillFix)
+    {
+        const uint ri = uint(r.y) * RW + uint(r.x);
+        const vec2 mA0 = unpackHalf2x16(snap.px[slot_of(prv) * RN + ri].x) * pc.s;
+        const vec2 mB0 = unpackHalf2x16(snap.px[slot_of(pc.seq) * RN + ri].x) * pc.s;
+        const vec2 ofs = vec2(osz);
+        const ivec2 rhi = ivec2(pc.rw - 1u, pc.rh - 1u);
+        /* screen-exit band (B's sample for this content is off-screen): the vector of the nearest scattered texel inward
+         * along B's vector, so the band warps on with the field next to it (#182, capture fgcap-g4t) */
+        /* TEST 5O b (owner on 5O at speed: "still there... maybe not as prominent"): whether this content's B sample is
+         * off the screen, asked with B's own vector HERE, missed most of the band - B shows farther, slower road here
+         * (178 km/h: only below y ~1980 of a band from the seam at ~1870), and the band's upper part went to (1), A
+         * warped by A's own vectors, the frame before's motion: about half, so it lagged with the seam moved up. With
+         * the fix the band is every hole whose seam content (the scattered texel inward) would be off the screen in B. */
+        const bool exitFix = (pc.hud_mask & 2097152u) == 0u;
+        if (hole && dot(mB0, mB0) > 64.0)
+        {
+            const vec2 qBt = c - (1.0 - pc.t) * mB0;
+            const bool offB = any(lessThan(qBt, vec2(0.0))) || any(greaterThanEqual(qBt, ofs));
+            if (offB || exitFix)
+            {
+                const vec2 d = normalize(mB0) * 12.0;
+                vec2 q = c;
+                for (int i = 0; i < 48; ++i)
+                {
+                    q += d;
+                    if (any(lessThan(q, vec2(0.0))) || any(greaterThanEqual(q, ofs)))
+                        break;
+                    const ivec2 rq = clamp(ivec2(q / pc.s), ivec2(0), rhi);
+                    if (keys.k[pc.half_ * RN + uint(rq.y) * RW + uint(rq.x)] != 0u)
+                    {
+                        const vec4 gn = imageLoad(lvl0, rq);
+                        const vec2 me = gn.xy * pc.s;
+                        const vec2 qf = c + pc.t * me;
+                        const vec2 qBe = c - (1.0 - pc.t) * me;
+                        if ((offB || any(lessThan(qBe, vec2(0.0))) || any(greaterThanEqual(qBe, ofs))) &&
+                            all(greaterThanEqual(qf, vec2(0.0))) && all(lessThan(qf, ofs)) && dot(me, me) < 2560000.0)
+                        {
+                            v = gn;
+                            exitBand = true;
+                            aOwn = true;
+                            if (exitFix && dot(me, me) > 64.0)
+                            {
+                                /* u: inward (B's sample of this content is off the screen the other way). The seam's
+                                 * content (at q) is at be in B and at sa in A; each frame's own vectors 48 px further in
+                                 * give that frame's gradient along u */
+                                const vec2 u = normalize(me);
+                                const vec2 be = clamp(q - (1.0 - pc.t) * me, vec2(0.5), ofs - 0.5);
+                                const vec2 bi = clamp(be + 48.0 * u, vec2(0.5), ofs - 0.5);
+                                const vec2 sa = clamp(q + pc.t * me, vec2(0.5), ofs - 0.5);
+                                const vec2 ai = clamp(sa + 48.0 * u, vec2(0.5), ofs - 0.5);
+                                const float lb = dot(bi - be, u), la = dot(ai - sa, u);
+                                if (lb > 24.0 && la > 24.0)
+                                {
+                                    /* B's vector grows by k a px outwards: this content's B position x solves
+                                     * x = c - (1 - t) (me + k s), s its distance out from be */
+                                    const vec2 k = (own4k(pc.seq, be) - own4k(pc.seq, bi)) / lb;
+                                    const float den = 1.0 - (1.0 - pc.t) * dot(k, u);
+                                    if (den > 0.35)
+                                    {
+                                        const float lm = length(me);
+                                        const float sx = clamp(dot(q - c, u) / den, 0.0, 1.5 * lm);
+                                        vec2 mx = me + k * sx;
+                                        if (dot(mx, mx) > 6.25 * lm * lm)
+                                            mx = me;
+                                        const vec2 qx = c + pc.t * mx;
+                                        if (all(greaterThanEqual(qx, vec2(0.0))) && all(lessThan(qx, ofs)))
+                                        {
+                                            const vec2 a0 = own4k(prv, sa);
+                                            mAx = a0 + (a0 - own4k(prv, ai)) / la * clamp(dot(sa - qx, u), 0.0, 1.5 * lm);
+                                            v = vec4(mx / pc.s, depth_at(prv, ivec2(qx / pc.s)), gn.w);
+                                            exitX = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        /* (1) a hole (what is here at time t only A shows): warped by A's own vectors - the A pixel that lands here,
+         * q = c + t * mA(q), three steps - not by a vector filled in from its neighbours (#182, capture fgcap-g1) */
+        if (hole && !exitBand)
+        {
+            vec2 mm = mA0;
+            bool inside = true;
+            for (int i = 0; i < 3 && inside; ++i)
+            {
+                const vec2 q = c + pc.t * mm;
+                inside = all(greaterThanEqual(q, vec2(0.0))) && all(lessThan(q, ofs));
+                if (inside)
+                {
+                    const ivec2 rq = clamp(ivec2(q / pc.s), ivec2(0), rhi);
+                    mm = unpackHalf2x16(snap.px[slot_of(prv) * RN + uint(rq.y) * RW + uint(rq.x)].x) * pc.s;
+                }
+            }
+            const vec2 qf = c + pc.t * mm;
+            if (inside && all(greaterThanEqual(qf, vec2(0.0))) && all(lessThan(qf, ofs)) && dot(mm, mm) < 2560000.0)
+            {
+                v = vec4(mm / pc.s, depth_at(prv, ivec2(qf / pc.s)), v.w);
+                aOwn = true;
+            }
+        }
+        /* (3) capture fgcap-g7 (#182): the player's car's bumper and plate came out with road spots and a second, shifted
+         * plate - the road just below the car in B is scattered up onto it. Where A and B both show the same thing at
+         * this place, still on the screen in both (their own vectors tiny against the motion used, depths close),
+         * nothing that only passes over between them is drawn: the place keeps its own (still) vector. */
+        const float m2 = dot(v.xy, v.xy) * pc.s * pc.s;
+        if (m2 > 64.0 && dot(mA0, mA0) < 0.02 * m2 && dot(mB0, mB0) < 0.02 * m2)
+        {
+            const float dA0 = depth_at(prv, r), dB0 = depth_at(pc.seq, r);
+            const float zA0 = metres(dA0), zB0 = metres(dB0);
+            if (mx3(ad3(fetch(frameA, p), fetch(frameB, p))) < (hdr() ? 6.0 : 10.0) &&
+                abs(zA0 - zB0) < 0.08 * min(zA0, zB0) + 0.10)
+            {
+                v = vec4(mix(mA0, mB0, pc.t) / pc.s, max(dA0, dB0), 1.0);
+                hole = false;
+                exitBand = false;
+                exitX = false;
+                aOwn = true;
+            }
+        }
+    }
+    const vec2 m = v.xy * pc.s;
     const vec2 qA = c + pc.t * m;
     const vec2 qB = c - (1.0 - pc.t) * m;
-    const vec4 cA = bilinear(frameA, qA, fsz);
-    const vec4 cB = bilinear(frameB, qB, fsz);
+    /* 2026-12-02: a sharper read. A sample between four texels is their mean, and on fine grain (asphalt, foliage)
+     * that mean is a blur: with one sample per pixel the generated frames still had 73-84 % of the real frames'
+     * detail in a pan (console captures, 11.60, PSSR 35 %; 64-76 % with the two samples blended). The read position
+     * is pulled towards the nearest texel's centre - its fraction through a smoothstep, four times - so most pixels read
+     * (nearly) one texel and only those close to half-way mix two: the same single filtered read, no jagged edges.
+     * Positions for the tests below (UI, depth) stay the true ones. /data/ps5-fg-blend2 (bit 5) reads as before. */
+    vec2 rqA = qA, rqB = qB;
+    if ((pc.hud_mask & 32u) == 0u)
+    {
+        /* four times: offline on a captured real frame (driving, sharpening HIGH) a plain read keeps 67 % of the
+         * detail, twice 80 %, four times 90 %, six times 97 % - four still mixes two texels near half-way */
+        vec2 fA = fract(qA - 0.5), fB = fract(qB - 0.5);
+        for (int k = 0; k < 4; ++k)
+        {
+            fA = fA * fA * (3.0 - 2.0 * fA);
+            fB = fB * fB * (3.0 - 2.0 * fB);
+        }
+        rqA = floor(qA - 0.5) + 0.5 + fA;
+        rqB = floor(qB - 0.5) + 0.5 + fB;
+    }
+    const vec4 cA = bilinear(frameA, rqA, fsz);
+    const vec4 cB = bilinear(frameB, rqB, fsz);
     const vec2 lim = vec2(osz);
     const bool inA = all(greaterThanEqual(qA, vec2(0.0))) && all(lessThan(qA, lim));
     const bool inB = all(greaterThanEqual(qB, vec2(0.0))) && all(lessThan(qB, lim));
+    /* r9: the two vehicle rules (the motion check below, the off-screen rule further down) stay away from where the HUD
+     * is drawn: the top 300 rows (bars, compass, money) and the minimap's corner with its rim. With them there, still
+     * HUD pixels came out wrong - automatic pan test, 11.60, 152-200 px/frame, three sets each: 1009-2523 wrong still
+     * pixels at the minimap with the rules, 50-76 without; and a vehicle is not up there. */
+    const bool nearhud = p.y < 300 || (p.x < 850 && p.y > 1600);
+    /* cost switches (mvfg.inc). Bit 7, "floor": the two warped samples blended and nothing else - what the pass costs
+     * at the least. Bit 8: no depth / motion visibility test on A. */
+    const uint stage = pc.hud_mask & 384u; /* 128: stop here; 256: after the weights; 384: before the HUD boxes */
+    if (stage == 128u)
+    {
+        imageStore(outImg, p, (cA + cB) / 510.0); /* 8-bit buffers only: a measuring switch */
+        return;
+    }
     bool visA = inA;
+    bool velRejA = false, mvRejB = false; /* fill_fix (2): a sample thrown out for good */
     const uint prev = pc.seq - 1u;
     if (visA && (tags.tag[slot_of(prev)] & ~CUT) == prev)
     {
         /* is the point hidden in A by something nearer? (frame j-1's depth, snapshotted two blocks ago) */
-        const ivec2 ra = clamp(ivec2(qA / S), ivec2(0), ivec2(RW - 1u, RH - 1u));
-        const float dA = uintBitsToFloat(snap.px[slot_of(prev) * RN + uint(ra.y) * RW + uint(ra.x)].y);
+        const ivec2 ra = ivec2(qA / pc.s);
+        const float dA = depth_at(prev, ra);
         /* polish round 1 (HANDOFF item 52): tighter (a car's bumper is only ~7 % nearer than the road just behind
          * it: 0.9 / 0.15 m let it through) and two-sided (A showing something much FARTHER than the point there
          * means the point was not there). Offline: deck frame 2851 error 17.28 -> 16.70, driving unchanged. */
@@ -679,14 +1263,61 @@ void main()
             float dn = dA;
             for (int k = 0; k < 4; ++k)
             {
-                const ivec2 rn = clamp(ra + ivec2(k == 0 ? 1 : (k == 1 ? -1 : 0), k == 2 ? 1 : (k == 3 ? -1 : 0)),
-                                       ivec2(0), ivec2(RW - 1u, RH - 1u));
-                dn = max(dn, uintBitsToFloat(snap.px[slot_of(prev) * RN + uint(rn.y) * RW + uint(rn.x)].y));
+                dn = max(dn, depth_at(prev, ra + ivec2(k == 0 ? 1 : (k == 1 ? -1 : 0), k == 2 ? 1 : (k == 3 ? -1 : 0))));
             }
             visA = metres(dn) > zP * 0.90 - 0.05;
         }
+        /* r5: and by motion. A tyre on the road, or a bumper just above it, is as far away as the road beside it, so
+         * depth cannot tell them apart: the road took the vehicle's pixels along - a second rear wheel smeared behind
+         * the bike, bits of the bumper on the road under the car (owner's videos, 11.60). What A shows at the sample
+         * (frame j-1's own motion there) must move like the point: otherwise it is another object and the point is
+         * hidden. Offline on two driving sets: error around the car 6.87 -> 5.62 and 9.39 -> 9.09. */
+#if MVFG_R5_MOTION
+        if (visA && !nearhud)
+        {
+            const ivec2 rc = clamp(ra, ivec2(0), ivec2(pc.rw - 1u, pc.rh - 1u));
+            const vec2 mA = unpackHalf2x16(snap.px[slot_of(prev) * RN + uint(rc.y) * RW + uint(rc.x)].x);
+            const vec2 mr = exitX ? mAx / pc.s : v.xy; /* the exit-band fix: A's own motion predicted for this content */
+            visA = distance(mA, mr) <= max(4.0, 0.45 * length(mr));
+        }
+#endif
+        /* (2) fill_fix (#182): a sample whose own vector is not the one used belongs to another object (similar depth
+         * passes the depth test: a second exhaust beside the car's) - thrown out for good. A's: the frame before's
+         * motion, so looser than B's; in the exit band also against its neighbours (the diffuser's fins, fgcap-g6),
+         * whether or not the depth test passed */
+        const float m2f = dot(m, m);
+        if (fillFix && m2f > 16.0)
+        {
+            const vec2 mref = exitX ? mAx : m; /* the exit-band fix: A's own motion predicted for this content */
+            const float lim = 0.35 * length(mref) + 8.0;
+            const ivec2 rc = clamp(ra, ivec2(0), ivec2(pc.rw - 1u, pc.rh - 1u));
+            const uint sA = slot_of(prev) * RN;
+            bool other = (visA && (!aOwn || exitBand)) || exitBand ?
+                length(unpackHalf2x16(snap.px[sA + uint(rc.y) * RW + uint(rc.x)].x) * pc.s - mref) > lim : false;
+            for (int k = 0; k < 4 && exitBand && !other; ++k)
+            {
+                const ivec2 q = clamp(rc + ivec2(k == 0 ? 2 : (k == 1 ? -2 : 0), k == 2 ? 2 : (k == 3 ? -2 : 0)), ivec2(0),
+                                      ivec2(pc.rw - 1u, pc.rh - 1u));
+                other = length(unpackHalf2x16(snap.px[sA + uint(q.y) * RW + uint(q.x)].x) * pc.s - mref) > lim;
+            }
+            if (other)
+            {
+                visA = false;
+                velRejA = true;
+            }
+        }
     }
     bool visB = !hole && inB;
+    if (fillFix && visB && dot(m, m) > 16.0)
+    {
+        const ivec2 rb = clamp(ivec2(qB / pc.s), ivec2(0), ivec2(pc.rw - 1u, pc.rh - 1u));
+        const vec2 mB = unpackHalf2x16(snap.px[slot_of(pc.seq) * RN + uint(rb.y) * RW + uint(rb.x)].x) * pc.s;
+        if (length(mB - m) > 0.25 * length(m) + 6.0) /* B's: its vector is the one scattered here, so tight */
+        {
+            visB = false;
+            mvRejB = true;
+        }
+    }
     /* the world next to the minimap (owner 2026-11-29 videos: white speckles, then a second panel offset down-left,
      * along its edges once the box shrank to the panel): a warped sample that lands on the panel carries the panel's
      * colours, so it gets no weight even when the other sample is a hole or hidden; when both land there, the nearer
@@ -704,19 +1335,39 @@ void main()
      * paste a shifted copy of it. Such a sample is rejected - the HUD was covering the world there - and the other
      * frame's is used; with both covered, the nearer real frame. The minimap is the panel test above. */
     bool hudBoth = false;
-    /* the compass per pixel with 8-bit buffers (in_compass above), as one box with 10-bit ones */
-    const bool cmp8 = compass_up && !hdr() && (pc.hud_mask & 1u) != 0u;
-    if ((pc.hud_mask & 4u) != 0u && length(m) > 2.0)
+    /* phase 2: a sample whose footprint touches its frame's UI is not the world - thrown out; both (or the other not
+     * visible): the nearer real frame */
+    if (exact)
     {
-        const bool hA = inA && (in_up_box(ivec2(qA), money_up, bars_up, popup_up, phone_up, notif_up) || on_hud(ivec2(qA), osz, compass_up && !cmp8));
-        const bool hB = inB && (in_up_box(ivec2(qB), money_up, bars_up, popup_up, phone_up, notif_up) || on_hud(ivec2(qB), osz, compass_up && !cmp8));
+        const bool sA = inA && uim_at(pc.seq - 1u, qA), sB = inB && uim_at(pc.seq, qB);
+        visA = visA && !sA;
+        visB = visB && !sB;
+        hudBoth = (sA && sB) || (sA && !visB) || (sB && !visA);
+    }
+    /* the compass per pixel with 8-bit buffers (in_compass above), as one box with 10-bit ones (v0.8) */
+    const bool cmp8 = compass_up && !hdr() && (hm & 1u) != 0u;
+    /* the compass strip, with 8-bit buffers and the HUD rules on */
+    const bool marks = !hdr() && (hm & 1u) != 0u;
+    const bool strip = marks && all(bvec4(p.x >= 1320, p.x < 2520, p.y >= 30, p.y < 170));
+    /* r11: the minimap the same way as the compass strip. The icons on its rim slide along it as the map turns - over
+     * 100 px per game frame in a fast pan - so they are marked but not still, and they came out in pieces at both
+     * of their places (automatic pan test and the owner's driving recordings, r9/r10: 519-1839 wrong still pixels
+     * there where the compass strip, with this rule, had 0). mapHold: on the panel or its rim (40 px: the icons
+     * stick out about 35), whatever carries the mark in the nearer real frame is shown from it. mapRej: out to
+     * 110 px a marked warped sample is thrown out, so that no piece of the panel or an icon is carried into the
+     * scene beside it. The map itself then moves with the real frames, like the rest of the HUD. */
+    const bool mapHold = marks && map_up && on_minimap(c, 40.0), mapRej = marks && map_up && on_minimap(c, 110.0);
+    bool rejA = false, rejB = false; /* a sample thrown out for being UI (any of the rules below) */
+    if ((hm & 4u) != 0u && length(m) > 2.0)
+    {
+        /* (with 8-bit buffers the compass rectangle is no source here: v0.8's per-pixel test below and, in its
+         * strip, a marked sample thrown out) */
+        const bool hA = inA && in_up_box(ivec2(qA), money_up, bars_up, popup_up, phone_up, notif_up);
+        const bool hB = inB && in_up_box(ivec2(qB), money_up, bars_up, popup_up, phone_up, notif_up);
         visA = visA && !hA;
         visB = visB && !hB;
         hudBoth = hA && hB;
-        /* build 15: one sample thrown out for landing on the HUD and the other frame does not show the point (off
-         * the screen in a fast pan, hidden): nothing to warp from - the blend of the two put copies of the money's
-         * icons beside it (offline, 330 px/frame pan). The nearer real frame instead. */
-        hudBoth = hudBoth || (hA && !visB) || (hB && !visA);
+        rejA = rejA || hA, rejB = rejB || hB;
     }
     if (cmp8 && length(m) > 2.0 && ((inA && in_compass(ivec2(qA))) || (inB && in_compass(ivec2(qB)))))
     {
@@ -749,9 +1400,10 @@ void main()
         visA = visA && !sA;
         visB = visB && !sB;
         hudBoth = hudBoth || (sA && sB) || (sA && !visB) || (sB && !visA);
+        rejA = rejA || sA, rejB = rejB || sB; /* (ours: a sample thrown out as UI) */
     }
-    if ((panelA && !visB) || (panelB && !visA))
-        hudBoth = true;
+    /* (the panel: not v0.7's rule here - one sample on the panel is a sample thrown out, as below) */
+    rejA = rejA || panelA, rejB = rejB || panelB;
     /* build 26: UI nobody told us about (prompts, wanted stars, notifications, markers). Where the two warped
      * samples disagree, one that sits on a still edge (still_edge above) is a piece of UI the world's motion carried
      * here: thrown out like the known HUD's; both, or the other not visible: the nearer real frame. Looked at only
@@ -761,35 +1413,61 @@ void main()
      * still UI texel (its filtered alpha is above 170 only if one of its four texels is 255) is thrown out. Offline
      * on three calibration sets: 0.1-1 % of the pixels change; on the two with UI nobody listed (a navigation panel,
      * markers) their error falls from 23-27 to 6. The still-edge test below stays for 10-bit buffers (2-bit alpha). */
-    if (!hdr() && (pc.hud_mask & 1u) != 0u && length(m) > 2.0)
+    if (!hdr() && (hm & 1u) != 0u && length(m) > 2.0)
     {
         /* build 28: asked only where the two samples disagree, with texel reads. Build 27 asked where the filtered
          * sample's own alpha was above 170 - and never threw a sample out on the console (copies of the money
          * beside it again, real frames): the alpha of a filtered sample is not the texels' there. */
-        const vec3 dq = abs(cA.rgb - cB.rgb);
-        const bool differ = max(dq.r, max(dq.g, dq.b)) > 12.0 || !inA || !inB;
-        const bool sA = differ && inA && ui_at(frameA, frameB, qA, osz), sB = differ && inB && ui_at(frameB, frameA, qB, osz);
+        const vec3 dq = ad3(cA, cB);
+        const bool differ = mx3(dq) > 12.0 || !inA || !inB;
+        /* in the compass strip a marked sample is thrown out even when it is not still: its letters and icons slide
+         * along the bar, and the compass check (dark ring, grey fill) misses the bar against a bright sky - the
+         * icons came out in pieces there (real frames, 11.60) */
+        /* 2026-12-02: and the mark itself. The two samples are the same piece of world seen in A and in B, so they
+         * carry the same world value (0, 85, 170 - or 255 both, a blown-out surface). One that is above every world
+         * value while the other is clearly lower was under the UI in its frame: thrown out. Per pixel and for soft
+         * edges too - with the element boxes off (they showed as rectangles in fast pans) a faint copy of the money
+         * stood beside it (owner, console, 2026-12-02: the samples that landed on its edges and shadows, which
+         * ui_at's full-mark test lets through). Bit 9 leaves it out with the UI-over rule. */
+        /* (the same test against this pixel's own value in the nearer real frame where the partner sample is off the
+         * screen - a fast pan near the screen's edge: there the marked sample came through with nothing to compare
+         * it with, and copies of the money's icon rings stood beside them, console captures at 156 px a frame) */
+        const bool mk = (pc.hud_mask & 8192u) == 0u; /* bit 13: /data/ps5-fg-nouiover (bit 9 in #164; #138 has 9) */
+        const float nra = pc.t < 0.5 ? texelFetch(frameA, p, 0).a * 255.0 : texelFetch(frameB, p, 0).a * 255.0;
+        const float refA = inB ? cB.a : nra, refB = inA ? cA.a : nra;
+        /* (exactly: a texel under the read that the world did not write, and more mark than the partner has) */
+        bool tA = false, tB = false;
+        if (mk && inA && off_level(cA.a) && cA.a - refA > 24.0)
+            tA = touched_at(frameA, rqA, osz);
+        if (mk && inB && off_level(cB.a) && cB.a - refB > 24.0)
+            tB = touched_at(frameB, rqB, osz);
+        const bool sA = inA && ((differ && ui_at(frameA, frameB, qA, osz)) || ((strip || mapRej) && cA.a > 200.0) || tA),
+                   sB = inB && ((differ && ui_at(frameB, frameA, qB, osz)) || ((strip || mapRej) && cB.a > 200.0) || tB);
         if (sA || sB)
         {
             visA = visA && !sA;
             visB = visB && !sB;
-            hudBoth = hudBoth || (sA && sB) || (sA && !visB) || (sB && !visA);
+            hudBoth = hudBoth || (sA && sB);
+            rejA = rejA || sA, rejB = rejB || sB;
         }
     }
-    if (hdr() && (pc.hud_mask & 1u) != 0u && length(m) > 2.0 && inA && inB)
+#if MVFG_HDR_STILL_EDGE /* off in this test build: the pass must stay within what the console's compiler takes */
+    if (hdr() && (hm & 1u) != 0u && length(m) > 2.0 && inA && inB)
     {
-        const vec3 dq = abs(cA.rgb - cB.rgb);
-        if (max(dq.r, max(dq.g, dq.b)) > 12.0)
+        const vec3 dq = ad3(cA, cB);
+        if (mx3(dq) > 12.0)
         {
             const bool eA = still_edge(ivec2(qA), osz), eB = still_edge(ivec2(qB), osz);
             if (eA || eB)
             {
                 visA = visA && !eA;
                 visB = visB && !eB;
-                hudBoth = hudBoth || (eA && eB) || (eA && !visB) || (eB && !visA);
+                hudBoth = hudBoth || (eA && eB);
+                rejA = rejA || eA, rejB = rejB || eB;
             }
         }
     }
+#endif
     /* 2026-12-02: a hole that fails A's depth test still takes A alone. A hole is a place nothing of B landed on: the
      * background a moving outline uncovers, seen in A only. Its motion and depth are the farthest neighbour's (the
      * pyramid fill), so its depth is that neighbour's, not the surface's, and the test against A's depth fails for
@@ -797,51 +1475,310 @@ void main()
      * occluder. A second, see-through copy of the player beside her in a fast pan, (1 - t) of the background's
      * motion away (calibration frames 16352-16353 rebuilt offline, 180 px a frame: 16 % of the pixels around her
      * outline were such holes, the dark band beside her hair; with A alone the door behind her is there). */
-    float wA = (visA && visB) ? 1.0 - pc.t : (visA ? 1.0 : (visB ? 0.0 : (hole && inA ? 1.0 : 1.0 - pc.t)));
+    /* 2026-12-02: visible in both -> the sample nearer in time ALONE, not the two blended. The two real frames show
+     * a moving surface at slightly different places and sizes (driving forward: the road grows), and the mean of two
+     * resampled pixels that do not line up exactly loses the fine grain: console captures, 11.60, PSSR 35 %, driving -
+     * the generated frames had 56-80 % of the real frames' detail in every band of the picture (v0.8's own figure,
+     * a slow pan at 1440p: 0.83), sharp / soft / soft forty times a second: the "blur" at the bottom and top of the
+     * screen. One sample keeps what the resampling leaves. /data/ps5-fg-blend2 (bit 5) blends as before. */
+    const float wBoth = (pc.hud_mask & 32u) != 0u ? 1.0 - pc.t : (pc.t < 0.5 ? 1.0 : 0.0);
+    float wA = (visA && visB) ? wBoth : (visA ? 1.0 : (visB ? 0.0 : (hole && inA ? 1.0 : 1.0 - pc.t)));
+    /* visible in neither frame (what is left after pass 8): not a blend (a see-through double image), and not always
+     * A (r2: where A shows the character there, a solid second copy of him stood beside himself, real frames at a
+     * glass door) - the sample that is farther in its own frame: the occluder is the nearer one by definition.
+     * Offline on five sets: error 21.4 against 23.0 (A), 27.9 (B), 22.5 (blend). */
+    /* r6: visible in neither and one of the samples is off the screen - the road under a car's rear bumper near the
+     * bottom of the screen: its B sample is below the screen (the edge texel, stretched: stripes) and its A sample
+     * is the bumper - the blend drew bumpers and plates in rows under the car (owner's video, 11.60, r5). Nothing
+     * to warp from: the nearer real frame, which shows road there. Offline on two driving sets the error on those
+     * pixels falls 18.1 -> 10.0 and 7.2 -> 6.3. */
+#if MVFG_R6_EDGE
+    if (!visA && !visB && !(inA && inB) && !nearhud)
+        hudBoth = true;
+#endif
+    /* fill_fix (2): "for good" - the fallbacks below never take a thrown-out sample back: the other one, else the
+     * nearer real frame */
+    const bool rejFill = !visA && !visB && (velRejA || mvRejB);
+    if (!visA && !visB && inA && inB && tags.tag[slot_of(prev)] == prev && !rejFill)
+    {
+        wA = depth_at(prev, ivec2(qA / pc.s)) <= depth_at(pc.seq, ivec2(qB / pc.s)) ? 1.0 : 0.0; /* reversed-Z: smaller = farther */
+    }
+    if (rejFill)
+    {
+        if (!velRejA && inA)
+            wA = 1.0;
+        else if (!mvRejB && inB && !hole)
+            wA = 0.0;
+        else
+            hudBoth = true;
+    }
     if (panelA != panelB)
         wA = panelA ? 0.0 : 1.0;
+    /* One sample thrown out as UI: the other frame's sample alone, whenever it is on the screen - also where that
+     * frame's point counts as hidden or a hole (it is world, warped to the right place). Before, such a pixel got the
+     * nearer real frame, unwarped: below a letterbox bar (the cinematic camera draws them as UI) a band up to 400 px
+     * tall stood still in a fast vertical camera move, with a seam where it ended (real frames, 11.60). Only with the
+     * other sample off the screen, or UI too, is there nothing to warp from: the nearer real frame. */
+    if (rejA != rejB)
+    {
+        if (rejA ? inB : inA)
+            wA = rejA ? 0.0 : 1.0;
+        else
+            hudBoth = true;
+    }
+    else if (rejA && rejB)
+        hudBoth = true;
+    /* r17 (2026-12-04), the temporal check - after HSgod/ps5-fpsunlocker-gta6 (GPL-3.0): its temporal motion validation
+     * (PR #56, AndrewsK30) and its colour guard (PR #45 / #52, joshdurum), carried over to two real frames. Both
+     * samples visible: they are the same piece of world seen in A and in B, so they look alike. Where they differ
+     * more than this pixel itself changed between A and B (a pixel left where it was would match better), and more
+     * than a tolerance that grows with that change (its floor 25 of 255, 0.75 of the change, plus a little on fast
+     * pans, at most 71), and the pixel itself does not change (r17b), the motion here does not belong to what is
+     * here: the nearer real frame, unwarped. The case
+     * it is for: the player's car barely moves on the screen while the road under it moves fast, and a bumper pixel
+     * that took the road's motion drew road on the bumper or bumper on the road. Not near the HUD (its own rules). */
+    bool tReject = false;
+    /* r18 rounds 5/6: the player's car - the nearest of the five points the Guard uses (62 % of the height): its depth
+     * and its own vector (round 5: the held shadow follows it; round 6: only near it) */
+    const uint crow = slot_of(pc.seq) * RN + uint(float(pc.rh) * 0.62) * RW;
+    uint carI = crow + uint(float(pc.rw) * 0.44);
+    float carD = -1.0;
+    for (int j = 0; j < 5; ++j)
+    {
+        const uint i = crow + uint(float(pc.rw) * (0.44 + 0.03 * float(j)));
+        const float d = uintBitsToFloat(snap.px[i].y);
+        if (d > carD)
+        {
+            carD = d;
+            carI = i;
+        }
+    }
+#if MVFG_R17_TEMPORAL
+    /* r18 (bumper-holes, 2026-12-05): the same test where only ONE sample is visible - its lone sample against the
+     * pixel itself in both real frames. The case: the chase camera's car and its shadow stay put on the screen while
+     * the road under them runs; the shadow is not in the motion buffer, so its pixels carry the road's motion. A's
+     * sample lands on the car (hidden: depth) and B's on bright road beyond the shadow, and the shadow was drawn as
+     * that bright road - except where the pixel happened to be still within 3 (kept as A + B), which left the
+     * shadow in black and white specks and blocks, the "holes" under the bumper (the same with r17 on or off: it
+     * only looks at pixels with both samples). Here such a pixel - still at its own place (r17b), its lone sample
+     * unlike it in A and in B - is the nearer real frame: the shadow stays with the car. Offline (a numpy port of
+     * this pass, frame k rebuilt from k-1 and k+1, ten daylight chase-camera sets, 720p render): the error under the
+     * bumper 8.1 -> 4.3 (exact UI masks; 8.4 -> 5.3 on the alpha rules), its pixels off by more than 40 4.9 -> 1.2 %,
+     * the car's box 2.6 -> 2.2; four older driving sets unchanged (5.69 -> 5.68). /data/ps5-fg/switches/noshadowhold
+     * (bit 17) leaves it out; notemporal (bit 20) leaves out r17's two-sample test. */
+    const bool r17on = (pc.hud_mask & 1048576u) == 0u && visA && visB; /* bit 20 (16 is TEST 5J's shadow edge) */
+    const bool holdOn = (pc.hud_mask & 131072u) == 0u; /* r18 and its rounds (noshadowhold) */
+    const bool r18on = holdOn && visA != visB;
+    if ((r17on || r18on || (holdOn && visA && visB)) && !hudBoth && !rejA && !rejB && !nearhud && length(m) > 2.0)
+    {
+        const vec4 pa = fetch(frameA, p), pb = fetch(frameB, p);
+        const vec4 lone = visA ? cA : cB;
+        /* r17: the two warped samples; r18: the lone one against this pixel in A and in B, the closer of the two */
+        const float err = r17on ? mx3(ad3(cA, cB)) : min(mx3(ad3(lone, pa)), mx3(ad3(lone, pb)));
+        const float still = mx3(ad3(pa, pb)); /* the pixel not moved */
+        const float half_m = 0.5 * length(m); /* HSgod's numbers are for half a frame's motion */
+        const float relax = min(30.0, max(0.0, half_m - 6.0));
+        const float tol = min(71.0, max(25.0, 0.75 * still) + relax);
+        /* r17b (2026-12-04, owner's video at speed): only where the pixel itself stays put - the same in A and B at
+         * its own place, as the player's car on the screen. Road passing under the car fails the colour test too
+         * (tyre smoke, wet reflections) and, shown unmoved, came out as staggered blocks of the road lines under the
+         * bumper and a ghost over the road at high speed; there the warped samples are kept. */
+        /* r18 round 5 (bumper-holes r5): r18's own tests without r17's allowance for fast pans (relax, up to 30) - a
+         * shadow is as dark at any speed, and at speed the allowance let the soft outer part of the shadow through as
+         * lit road (a light halo along its outline). r17 keeps it. */
+        tReject = (r17on || r18on) && err > (r17on ? tol : min(71.0, max(25.0, 0.75 * still))) && err > still && still < 24.0;
+        /* r18 round 2 (bumper-holes r2, console A/B of r1: a speckled rim along the shadow's outer edge). Over textured
+         * road (gravel) the road's grain runs under the shadow, so the pixel itself is not still (over 24) although the
+         * shadow is: the outer, lighter part of the shadow came out as lit road with dark blobs. The same test once more
+         * on 4-tap means 8 px out (each tap a 2x2 mean, so 16 texels over 17x17): the grain averages out, the shadow does
+         * not. A screen-still shading the lone sample does not carry - the nearer real frame. Offline (ten sets, with
+         * the UI-over change below): the error under the bumper 4.31 -> 4.16 (exact UI masks; 5.25 -> 4.80 on the alpha
+         * rules), its pixels off by more than 40 1.21 -> 1.01 % (2.22 -> 1.62 %); four older driving sets unchanged. */
+        /* r18 round 4 (bumper-holes r4, console A/B of r3: still a speckled band along the shadow's edge, and squares
+         * under the bumper): the same mean test where both samples are visible - their means disagree while the
+         * place's does not (A's sample in the shadow, B's on lit road, or the other way round), whatever each pixel
+         * does around r17's per-pixel limits */
+        if (holdOn && !tReject && !hdr())
+        {
+            /* (8-bit buffers only: the hardware's filtered reads; with 10-bit ones each would be four unpacked texels,
+             * about 4000 words more in a pass at the size the console's compiler takes) */
+            vec4 bA = vec4(0.0), bB = vec4(0.0), bqA = vec4(0.0), bqB = vec4(0.0);
+            for (int k = 0; k < 4; ++k)
+            {
+                const vec2 d = vec2((k & 1) != 0 ? 8.0 : -8.0, (k & 2) != 0 ? 8.0 : -8.0);
+                bA += textureLod(frameA, (c + d) / fsz, 0.0);
+                bB += textureLod(frameB, (c + d) / fsz, 0.0);
+                bqA += textureLod(frameA, (qA + d) / fsz, 0.0);
+                bqB += textureLod(frameB, (qB + d) / fsz, 0.0);
+            }
+            const vec4 bL = visA ? bqA : bqB;
+            const float sb = 63.75 * mx3(ad3(bA, bB)); /* (0..1 reads: x 255 / 4) */
+            const float eb = visA && visB ? mx3(ad3(bqA, bqB)) : min(mx3(ad3(bL, bA)), mx3(ad3(bL, bB)));
+            tReject = 63.75 * eb > min(71.0, max(16.0, 0.75 * sb)) && sb < 24.0; /* round 5: no allowance; means: 16 */
+        }
+    }
+    /* r18 round 6 (bumper-holes r6, owner on r5: "only like flickering"): the tests above use the samples at this
+     * generated frame's time, and 11 % of the shadow region's pixels were held in one generated frame and warped in
+     * the next. One more test that is the same for both: B's own vector at this pixel (not the motion at time t),
+     * samples half way (A at c + m/2, B at c - m/2), the 4-tap means of round 2 - either sample's mean unlike the
+     * other, or both unlike the place's own while the place is still. Near the player only (within twice the car's
+     * distance: the shadow is on the ground beside it). */
+    if (holdOn && !tReject && !hdr() && !hudBoth && !rejA && !rejB && !nearhud)
+    {
+        const uint ri = slot_of(pc.seq) * RN + uint(r.y) * RW + uint(r.x);
+        const vec2 m5 = unpackHalf2x16(snap.px[ri].x) * pc.s;
+        if (uintBitsToFloat(snap.px[ri].y) >= 0.5 * carD && dot(m5, m5) > 4.0 && dot(m5, m5) < 1e6)
+        {
+            vec4 bA = vec4(0.0), bB = vec4(0.0), bqA = vec4(0.0), bqB = vec4(0.0);
+            for (int k = 0; k < 4; ++k)
+            {
+                const vec2 d = vec2((k & 1) != 0 ? 8.0 : -8.0, (k & 2) != 0 ? 8.0 : -8.0);
+                bA += textureLod(frameA, (c + d) / fsz, 0.0);
+                bB += textureLod(frameB, (c + d) / fsz, 0.0);
+                bqA += textureLod(frameA, (c + 0.5 * m5 + d) / fsz, 0.0);
+                bqB += textureLod(frameB, (c - 0.5 * m5 + d) / fsz, 0.0);
+            }
+            const float s6 = 63.75 * mx3(ad3(bA, bB));
+            const float e6 = 63.75 * max(mx3(ad3(bqA, bqB)), min(mx3(ad3(bqA, bA)), mx3(ad3(bqB, bB))));
+            tReject = e6 > min(71.0, max(16.0, 0.75 * s6)) && s6 < 24.0;
+        }
+    }
+#endif
     vec4 o = cA * wA + cB * (1.0 - wA);
+    if (stage == 256u)
+    {
+        imageStore(outImg, p, o / 255.0);
+        return;
+    }
     /* the HUD: the same at the same place in A and B while the scene moves under it -> keep it in place */
     const vec4 a0 = fetch(frameA, p), b0 = fetch(frameB, p);
-    if (hudBoth)
-        o = pc.t < 0.5 ? a0 : b0; /* both samples were HUD: the world here is unknown, show the nearer real frame */
-    const vec3 dd = abs(a0.rgb - b0.rgb);
-    const float du = max(dd.r, max(dd.g, dd.b));
-    if (du < 3.0 && length(m) > 2.0)
+    const vec4 nr = pc.t < 0.5 ? a0 : b0; /* the nearer real frame at this pixel (once, not at every use) */
+    const bool tHeld = tReject && (pc.hud_mask & 131072u) == 0u; /* held by r17 / r18 with r18's rounds on */
+    if (hudBoth || tReject)
+        o = nr; /* both samples were HUD (the world here is unknown), or r17: the motion is not this pixel's */
+    /* r18 round 5: a held pixel (the car's shadow) is taken from the nearer real frame where the player's car puts it
+     * at time t, not where it was: the car's own vector, read where the Guard looks for the player (the nearest of
+     * five points across the screen at 62 % of its height). Drifting, the car moves up to ~17 px a frame on the screen
+     * and the held shadow lagged by a third of it. */
+    if (tHeld && !hudBoth)
+        o = mix(a0, b0, pc.t); /* round 6 below: the crossfade (here unshifted: 10-bit buffers, or no sane vector) */
+    if (tHeld && !hudBoth && !hdr()) /* (8-bit buffers: the hardware's filtered read, as round 2) */
+    {
+        const vec2 mc = unpackHalf2x16(snap.px[carI].x) * pc.s;
+        /* round 6 (bumper-holes r6, owner on r5: "only like flickering"): the held value is A and B where the car puts
+         * them, crossfaded by t, not the nearer frame alone. The shown sequence was A, A, B, B in the held shadow (the
+         * road's grain under it jumping once in the middle, with whatever was warped beside it); now A, 2/3 A + 1/3 B,
+         * 1/3 A + 2/3 B, B. */
+        if (dot(mc, mc) < 4096.0) /* (a sane vector: not the sky's marker) */
+            o = 255.0 * mix(textureLod(frameA, (c + pc.t * mc) / fsz, 0.0), textureLod(frameB, (c - (1.0 - pc.t) * mc) / fsz, 0.0), pc.t);
+    }
+    const vec3 dd = ad3(a0, b0);
+    const float du = mx3(dd);
+    /* r16 (PR #107 by emoose): a thin object crossing a flat background - a telephone pole against a blue sky - passes
+     * the same test: A and B both show the background at this place, the object being elsewhere at both times, so the
+     * rule painted the background over it and the object only moved in the real frames. What arrives here at time t
+     * is then much nearer than what A and B show here; for a HUD it is about as far. No still-pixel rule where the
+     * point arriving at time t is under 0.8x the distance of both. */
+    /* (in the depth buffer's own units, reversed: nearer = larger, 1.25x = 0.8x the distance; a sky's 0 passes) */
+    /* all(bvec) and not a chain of &&: each && costs the pass about twenty words in branches, and it is at the size
+     * the console's shader compiler takes. (A's depth is read without asking whether its snapshot is this block's:
+     * after a camera cut that is one frame of the old rule.) */
+    const bool passing = all(bvec3(!hole, v.z > 1.25 * depth_at(pc.seq, r), v.z > 1.25 * depth_at(prev, r)));
+    /* bumper-holes r4 (owner, r3 at speed: the car and the road around it "ghost", bands of tearing and blur at the
+     * screen's bottom, sides and top). On a smooth road at speed many pixels happen to be the same in A and B within
+     * 3, and this rule showed them unmoved (the mean of A and B) between their warped neighbours: a network of cell
+     * outlines over the road (offline at 211 km/h, the generated frame's edge detail 1.2-2.0x the real frame's, most
+     * at the screen's edges, where the motion is largest) and, around the car, the same as speckle; with r5's unwarped
+     * blend below (a double image of the road beside the car, in the tyre smoke). Both rules are for UI the motion
+     * does not describe - with the UI known (the exact masks, or the 8-bit alpha mark) the UI rules hold it, and these
+     * two are left out. Offline (the console's path: one frame interval, t = 1/3, nine day / high-speed sets): isolated
+     * specks around the car and its shadow 0.19 -> 0.05 % of the pixels (with r4's shadow rounds); at 211 km/h the generated frame's edge
+     * detail against the real frame's 1.22 -> 1.06 in the middle, 1.49 -> 1.15 / 1.59 -> 1.33 in the left / right
+     * bands, 1.63 -> 1.25 above the bottom band. The mean error rises a little (the mean of A and B is soft: 6.80 ->
+     * 6.87 on the bumper sets, 4.23 -> 4.42 on four older driving sets). r5: an option until judged on the console -
+     * off by default (both rules as before); /data/ps5-fg/switches/nostillmean (bit 18) leaves them out. */
+    const bool uiKnown = (exact || marks) && (pc.hud_mask & 262144u) != 0u;
+    if (du < 3.0 && length(m) > 2.0 && !passing && !uiKnown)
         o = (a0 + b0) * 0.5;
     /* overlays the game's vectors do not describe (the minimap's moving map, owner 2026-11-28; HUD markers): where
      * both warped samples are valid but clearly disagree while the same place barely changed, the same place wins.
      * Strict on purpose: offline (mvfg_proto.py --consistency 2) it fires on 2-3.5 % of world pixels and lowers the
      * error slightly; the loose version (14-21 %) raised it. */
-    else if (visA && visB)
+    /* (r18 round 4: a pixel r17 / r18 held stays held - build 15 and r5 below put A's or B's sample back on it,
+     * pixel by pixel: specks along the shadow's edge) */
+    else if (visA && visB && !tHeld)
     {
-        const vec3 dwv = abs(cA.rgb - cB.rgb);
-        const float dw = max(dwv.r, max(dwv.g, dwv.b));
-        if (du < 0.25 * dw && du < 24.0 && dw > 48.0)
+        const vec3 dwv = ad3(cA, cB);
+        const float dw = mx3(dwv);
+        /* V0.10 TEST 5J (bit 16, /data/ps5-fg/switches/noshadowedge = off): the box around the car at speed (owner,
+         * 2026-12-06). A car's shadow stays put on the screen while the road runs under it. Near its edge one warped
+         * sample is in the shadow and the other in the light - in a band as wide as the road moves in a frame, and at
+         * the band's far side, where one sample lands on the shadow's soft edge (captures edge5-motion-071453: a dotted
+         * line 12-18 px behind the shadow, an echo of its outline that moves out with speed). The rules below held the
+         * same place there (the road's texture stood still in the band) or let the soft edge through (the echo). The
+         * same place barely changes: its brightness is the light the point arriving here has at time t. The warped
+         * sample whose brightness is clearly the nearer to it shows that point of the road under that light: it alone,
+         * moving with the road. (TEST 5H mixed the two to the same place's brightness per pixel: that froze the
+         * road's fine detail with it, and it left the echo.) */
+        const vec3 Y = vec3(0.299, 0.587, 0.114);
+        const float lU = dot((a0 * (1.0 - pc.t) + b0 * pc.t).rgb, Y);
+        const float eA = abs(dot(cA.rgb, Y) - lU), eB = abs(dot(cB.rgb, Y) - lU);
+        if (all(bvec4((pc.hud_mask & 65536u) != 0u, !hudBoth, du < 24.0, dw > 20.0)) &&
+            all(bvec2(max(eA, eB) > 20.0, min(eA, eB) < 0.4 * max(eA, eB))))
+            o = eA < eB ? cA : cB;
+        /* r5: 0.5 / 24 (was 0.25 / 48): a vehicle's shadow stays put on the screen while the road runs under it, and
+         * its edge is only 25-40 units darker - it was warped with the road and came out ragged. Offline on two
+         * driving sets and one on foot the frame's error falls (5.3-6.3 % of the pixels take this rule). */
+#if MVFG_R5_RELAX
+        else if (du < 0.5 * dw && du < 24.0 && dw > 24.0)
+#else
+        else if (du < 0.25 * dw && du < 24.0 && dw > 48.0 && !uiKnown)
+#endif
             o = a0 * (1.0 - pc.t) + b0 * pc.t;
         /* build 15: both samples count as visible but show clearly different things (a marker drawn over the world,
          * a light, a reflection - things the motion vectors do not describe): blending them is the double image
          * (owner 2026-11-30: ghosting on lights and markers; a calibration set showed a floating marker twice, half
          * see-through). The sample nearer in time alone: one solid copy. */
         else if (dw > 40.0 && !hudBoth)
+        {
             o = pc.t < 0.5 ? cA : cB;
+            /* bumper-holes r3 (console A/B of r2: a dark speckled rim along the shadow's outer and lower edge). Lit road
+             * just outside the car's shadow: A's sample lands inside the shadow (the road came from under the car), B's
+             * on lit road; the two differ by more than 40 and the first generated frame took A's - dark specks
+             * wherever r17 / r18 did not hold the pixel (offline, 70-95 % of the too-dark pixels there). Where the pixel
+             * itself changes little (under 48: the penumbra shifts a little against the road, 24..33 there), the sample
+             * like it - the nearer real frame's value here - is the one that belongs: still one solid copy. Offline (ten
+             * sets, the first generated frame's choices): too-dark pixels around the car -34 %, the error under the
+             * bumper 4.44 -> 4.05, its pixels off by more than 40 1.30 -> 0.90 %; the older driving sets 5.69 -> 5.65.
+             * Part of r18's switch (noshadowhold). */
+            if (holdOn) /* round 4: whatever the pixel itself does (the 48 of round 3 still left specks) */
+                o = mx3(ad3(cA, nr)) <= mx3(ad3(cB, nr)) ? cA : cB;
+        }
     }
     if (panelA && panelB)
-        o = pc.t < 0.5 ? a0 : b0;
+        o = nr;
+    if (stage == 384u)
+    {
+        imageStore(outImg, p, o / 255.0);
+        return;
+    }
     /* the HUD's fixed overlays, never interpolated while they are up (owner 2026-11-28: the minimap still ghosted
      * looking left/right - its map moves, so no per-pixel rule can tell it from the world): the nearer real frame, so
      * the map updates at the game's own rate, sharp. The minimap box is its panel's own rounded rectangle (owner
      * 2026-11-29: the old 40..720 x 1720..2150 box showed the juddering scene in a strip around the panel); the blips
      * on its rim stick out of it and get the per-pixel rules above. The compass box (top centre) from
      * capture-20261128-183039 and calib-20261128-182035: its bar is see-through, so it covers the letters and blips. */
-    if ((pc.hud_mask & 1u) != 0u)
+    if ((hm & 1u) != 0u)
     {
-        /* always on: the full rectangle, so the icons on the panel's rim stay in it (the panel's own shape cut them
-         * in half: the outside half was warped with the world) */
-        const bool minimap = always ? (p.x >= 40 && p.x < 720 && p.y >= 1720 && p.y < 2150) : on_minimap(c, 0.0);
+        /* TEST 5N: always on = the panel's own rounded rectangle too, the minimap only counted as up without the
+         * check. The full 40..720 x 1720..2150 rectangle it used held a 680x430 box of the scene from the nearer
+         * real frame - the road in it moved at the game's rate beside the generated road (a tester's video at speed,
+         * 2026-12-06: "the UI peels away the faster I drive"; the owner on 2026-11-29 about the same box). The icons
+         * on the rim get the strip rule below, as with the check. */
+        const bool minimap = on_minimap(c, 0.0);
         const bool compass = p.x >= 1320 && p.x < 2520 && p.y >= 30 && p.y < 170;
         if (minimap && map_up)
-            o = pc.t < 0.5 ? a0 : b0;
+            o = nr;
         /* build 2: an element that is up (pass 7) - its whole box from the nearer real frame, like the minimap */
         /* build 24: not the whole box any more (the scene inside it was a frame behind: a faint rectangle around the
          * money, the bars and the popup in a fast pan) - only the HUD's own pixels, found as in the minimap's strip:
@@ -879,18 +1816,18 @@ void main()
                 o = n0;
         }
         /* build 25: the compass box the same way (a post behind it was cut off at the box's edge) */
-        else if ((compass && compass_up) || ((pc.hud_mask & 4u) != 0u && in_up_box(p, money_up, bars_up, popup_up, phone_up, notif_up)))
+        else if ((hm & 4u) != 0u && in_up_box(p, money_up, bars_up, popup_up, phone_up, notif_up))
         {
-            const vec4 n0 = pc.t < 0.5 ? a0 : b0;
+            const vec4 n0 = nr;
             const vec4 other = pc.t < 0.5 ? bilinear(frameB, c - m, fsz) : bilinear(frameA, c + m, fsz);
-            const vec3 en = abs(n0.rgb - other.rgb), dwr = abs(cA.rgb - cB.rgb);
-            bool hudpx = du < 3.0 || max(en.r, max(en.g, en.b)) > 40.0 || max(dwr.r, max(dwr.g, dwr.b)) > 40.0;
+            const vec3 en = ad3(n0, other), dwr = ad3(cA, cB);
+            bool hudpx = du < 3.0 || mx3(en) > 40.0 || mx3(dwr) > 40.0;
             for (int k = 0; k < 4 && !hudpx; k++)
             {
                 const ivec2 q = clamp(p + ivec2(k == 0 ? 2 : (k == 1 ? -2 : 0), k == 2 ? 2 : (k == 3 ? -2 : 0)),
                                       ivec2(0), osz - 1);
                 const vec3 e = abs(fetch(frameA, q).rgb - fetch(frameB, q).rgb);
-                hudpx = max(e.r, max(e.g, e.b)) < 3.0;
+                hudpx = mx3(e) < 3.0;
             }
             if (hudpx)
                 o = n0;
@@ -905,29 +1842,162 @@ void main()
          * blips whole in all three, the world around the panel as before. */
         else if (map_up && on_minimap(c, 34.0))
         {
-            const vec4 n0 = pc.t < 0.5 ? a0 : b0;
+            const vec4 n0 = nr;
             const vec4 other = pc.t < 0.5 ? bilinear(frameB, c - m, fsz) : bilinear(frameA, c + m, fsz);
-            const vec3 en = abs(n0.rgb - other.rgb), dwr = abs(cA.rgb - cB.rgb);
-            if (max(en.r, max(en.g, en.b)) > 40.0 || max(dwr.r, max(dwr.g, dwr.b)) > 40.0)
+            const vec3 en = ad3(n0, other), dwr = ad3(cA, cB);
+            if (mx3(en) > 40.0 || mx3(dwr) > 40.0)
                 o = n0;
         }
-        /* build 24: further out (to 110 px) a world pixel can still get a blip through one of its warped samples in
-         * a fast pan (a sliver of the anchor 45 px beside the panel, real frames at 150 px/frame): where the two
-         * samples disagree there, the nearer real frame */
-        else if (map_up && on_minimap(c, 110.0))
-        {
-            const vec3 dwr = abs(cA.rgb - cB.rgb);
-            if (max(dwr.r, max(dwr.g, dwr.b)) > 40.0)
-                o = pc.t < 0.5 ? a0 : b0;
-        }
+        /* (build 24's rule for the strip out to 110 px is gone: with the game's UI mark a warped sample on a blip is
+         * thrown out before it gets here) */
         /* build 15: the per-pixel hold in the fixed areas (unchanged within 24 -> the nearer real frame) is gone with
          * on_hud's areas: on soft backgrounds it held the world (the blurred patches around the HUD). */
     }
     /* build 27: and a pixel that is itself still UI by its alpha keeps the nearer real frame, wherever it is (the
      * minimap and its strip keep their own rules: its map moves under the 255) */
-    if (!hdr() && (pc.hud_mask & 1u) != 0u && length(m) > 2.0 && a0.a >= 220.0 && b0.a >= 220.0 && du < 64.0 &&
-        !(map_up && on_minimap(c, 110.0)))
+    /* UI motion (bit 12, PASS 12 here - #163's 11; 2026-12-02): UI that moves with the world (an interaction prompt or marker drawn over
+     * its object: uimo captures, within 0.6 px of the world's motion under it) - held, it moved in real-frame steps
+     * against a world that moves smoothly. A MOVING tile's UI is drawn where it is at time t: its pixels, from the
+     * nearer real frame, at that frame's place along the tile's motion (rigid: the element as a whole). Its place in
+     * the nearer frame, where it is no longer at time t, is not held: the world there is the interpolation above
+     * (it moves with the element, so its samples land beside it). Still, unsure and unlisted UI is held as before. */
+    bool drawn = false, gone = false;
+    vec4 drawn_c = vec4(0.0);
+    if (exact && (pc.hud_mask & 4096u) != 0u && tags.tag[UIMO_TAG] == pc.seq)
+    {
+        const uint D = tile_of(p);
+        /* round 0: the tile the pixel lands on in B must be the one whose motion took it there; round 1 (none did): any
+         * MOVING tile will do - neighbouring tiles' motions differ by tenths of a pixel, and the pixel columns between
+         * their claims were left out (offline on uimo capture 2: a 1-px line through the prompt) */
+        for (uint round_ = 0u; round_ < 2u && !drawn; ++round_)
+            for (uint k = 0u; k < TL_K && !drawn; ++k)
+            {
+                const uint T = masks.w[TL_OFF + (pc.half_ * TN + D) * TL_K + k];
+                if (T == TL_NONE)
+                    break;
+                const vec2 d = unpackHalf2x16(masks.w[TM_OFF + 2u * T]);
+                const vec2 pB = c + (1.0 - pc.t) * d, pA = pB - d;
+                const ivec2 iB = ivec2(floor(pB));
+                const uint tB = tile_of(iB);
+                if (round_ == 0u ? tB != T : (tB == TL_NONE || masks.w[TM_OFF + 2u * tB + 1u] != TS_MOVING))
+                    continue;
+                if (pc.t < 0.5 ? uim(pc.seq - 1u, ivec2(floor(pA))) : uim(pc.seq, iB))
+                {
+                    drawn = true;
+                    drawn_c = pc.t < 0.5 ? bilinear(frameA, pA, fsz) : bilinear(frameB, pB, fsz);
+                }
+            }
+        if (!drawn && pc.t >= 0.5)
+            gone = uim(pc.seq, p) && masks.w[TM_OFF + 2u * D + 1u] == TS_MOVING;
+        else if (!drawn && uim(pc.seq - 1u, p))
+            for (uint k = 0u; k < TL_K && !gone; ++k)
+            {
+                const uint T = masks.w[TL_OFF + (2u * TN + D) * TL_K + k];
+                if (T == TL_NONE)
+                    break;
+                const ivec2 iB = ivec2(floor(c + unpackHalf2x16(masks.w[TM_OFF + 2u * T])));
+                const uint tB = tile_of(iB);
+                /* not B's mask there too: an edge pixel of A's element (anti-aliased) whose partner in B is not UI
+                 * stayed held - a stale speck beside the moved prompt (offline) */
+                gone = tB != TL_NONE && masks.w[TM_OFF + 2u * tB + 1u] == TS_MOVING;
+            }
+    }
+    /* the compass strip: whatever carries the mark in the nearer real frame is shown from it (letters, icons, the
+     * marker - and a bright sky behind them, which looks the same held) */
+    /* 2026-12-02: THE UI OVER THE GENERATED WORLD. The mark's strength is the UI's opacity blended over the world's
+     * own value: a = al * 255 + (1 - al) * a_world (console capture, 11.60, PSSR: around the money, the bars, the
+     * minimap and the game's performance counter 0.7-4.5 % of the pixels carry an in-between value, and 98-100 % of
+     * those lie above the world's value around them). So a real pixel that the UI touches is
+     *     nr = al * U + (1 - al) * W        (U: the UI's colour, W: the world behind it in the nearer real frame)
+     * and what belongs in the generated frame is al * U + (1 - al) * G = nr + (1 - al) * (G - W), with G the world
+     * generated for this place. W is not visible here, but the other real frame shows that same piece of world at
+     * c -/+ m, where no UI covers it; a_world is its alpha there. Opaque UI comes out as nr - also digits that change
+     * from frame to frame (the game's counter: they failed the "same in both frames" test of the rule below and were
+     * generated as scenery) - and soft edges, shadows and see-through panels keep the UI still while the world behind
+     * them moves at the generated rate (before: only pixels at full mark were held, the edges were warped with
+     * whatever passed behind - text shimmering over foliage, owner 2026-12-02). Not where the other frame's piece is
+     * itself marked or blown out (a slow pan: still inside the same glyph; a white sky): the rule below. One more
+     * bilinear read, on the pixels the UI touches only. /data/ps5-fg-nouiover (bit 9) leaves it out. */
+    bool ui_done = false;
+    /* bumper-holes r2: not where r17 / r18 found that the motion here is not this pixel's (it composited the warped
+     * world under "UI" that is the shadow's own soft edge: the game's alpha between 0 and 170 there) - the rules below
+     * hold such a pixel from the nearer real frame. With r18 off (noshadowhold), as before. */
+    if (marks && (pc.hud_mask & 8192u) == 0u && length(m) > 2.0 && !(strip || mapHold) && !tHeld && nr.a > 0.5 &&
+        abs(nr.a - 85.0) > 0.5 && abs(nr.a - 170.0) > 0.5 && !(map_up && on_minimap(c, 34.0)))
+    {
+        const vec2 qo = pc.t < 0.5 ? c - m : c + m;
+        if (all(greaterThanEqual(qo, vec2(0.0))) && all(lessThan(qo, lim)))
+        {
+            /* (8-bit buffers only here - `marks` - so the hardware's own filtered read, not bilinear()'s unpacking) */
+            const vec4 ow = (pc.t < 0.5 ? textureLod(frameB, qo / fsz, 0.0) : textureLod(frameA, qo / fsz, 0.0)) * 255.0;
+            if (!off_level(ow.a) && nr.a - ow.a > 40.0)
+            {
+                const float al = clamp((nr.a - ow.a) / (255.0 - ow.a), 0.0, 1.0);
+                const bool cleanA = inA && !rejA && !off_level(cA.a), cleanB = inB && !rejB && !off_level(cB.a); /* a warped sample free of UI */
+                if (al > 0.97 || !(cleanA || cleanB))
+                    o = nr;
+                else
+                {
+                    const vec4 g = (cleanA && cleanB) ? cA * wA + cB * (1.0 - wA) : (cleanA ? cA : cB);
+                    o = vec4(clamp(nr.rgb + (1.0 - al) * (g.rgb - ow.rgb), vec3(0.0), vec3(255.0)), nr.a);
+                }
+                ui_done = true;
+            }
+        }
+    }
+    if (ui_done)
+    {
+    }
+    else if ((strip || mapHold) && nr.a >= UI_A)
+        o = nr;
+    else if (marks && all(bvec4(length(m) > 2.0, a0.a >= UI_A, b0.a >= UI_A, du < 64.0)) && !(map_up && on_minimap(c, 34.0)))
+    {
+        /* Not where the mark is only an overexposed sky or wall and something crosses it between the two frames: both
+         * warped samples then show that thing, agree, and neither is UI - the world's answer stands. Held, the pixel
+         * showed the sky of both real frames and the thing vanished from the generated frames: poles and palm trunks
+         * broke up into dots in a fast pan (owner's recording, 11.60, 2026-12-01). UI with structure (ui_edge_px) is
+         * held whatever the samples say; flat marked areas (a letterbox bar, a panel) when the samples do not agree. */
+        /* r3: "agree" was too strict (a trunk's bark differs between its two samples by more than 12: the trunk still
+         * came out in dashes, real frames at 136 px/frame). What tells the crossing thing from UI is that neither
+         * sample carries the mark: both are world. Under a letterbox bar or beside a panel one of the two is marked. */
+        const bool world_crosses = all(bvec4(inA, inB, !rejA, !rejB)) && max(cA.a, cB.a) < 200.0;
+        if (!world_crosses || ui_edge_px(p, osz))
+            o = nr;
+    }
+    else if (marks && (pc.hud_mask & 8192u) == 0u && length(m) > 2.0 && !(map_up && on_minimap(c, 34.0)) &&
+             tch(a0.a) && tch(b0.a))
+    {
+        /* 2026-12-02: where the UI-over rule above had nothing to read (the world behind this pixel is off the screen
+         * in the other frame, or under UI there too - a fast pan, the HUD near the screen's edge): UI that touches
+         * this pixel in both real frames (at any strength: it may be fading in or out) stays at this place. A soft edge (in-between mark):
+         * the nearer real frame. Full mark whose colour changes (a ring filling, digits; the rule before this one
+         * takes the ones that look the same): the nearer real frame when it has structure around it, as a blown-out
+         * sky has none. Console captures, 156 px a frame: 4 % of the money's full-mark pixels and 6-17 % of its soft
+         * edges were generated as scenery in such frames. */
+        if (nr.a < UI_A || ui_edge_px(p, osz))
+            o = nr;
+    }
+    /* phase 2: the UI itself - the nearer real frame's pixels wherever its mask has UI. Sharp, at the game's own rate,
+     * appearing / leaving at the midpoint; the scene behind see-through UI is that frame's too (~0.1 % of pixels). */
+    const bool held = exact && !gone && uim(pc.t < 0.5 ? pc.seq - 1u : pc.seq, p);
+    if (held)
         o = pc.t < 0.5 ? a0 : b0;
+    if (drawn)
+        o = drawn_c;
+    /* the masks made visible (bit 10, /data/ps5-fg-uimaskdebug): the nearer real frame's UI pixels tinted magenta in the
+     * generated frames - with the masks on or not, whenever both slots hold their frames; moved UI (bit 12) cyan */
+    if ((pc.hud_mask & 1024u) != 0u && drawn)
+        o.rgb = mix(o.rgb, hdr() ? vec3(0.0, 166.0, 166.0) : vec3(0.0, 255.0, 255.0), 0.6);
+    else if ((pc.hud_mask & 1024u) != 0u && masks_for(pc.seq) && masks_for(pc.seq - 1u) && !gone &&
+        uim(pc.t < 0.5 ? pc.seq - 1u : pc.seq, p))
+        o.rgb = mix(o.rgb, hdr() ? vec3(166.0, 0.0, 166.0) : vec3(255.0, 0.0, 255.0), 0.6); /* HDR: ~the UI's paper white, not 10000 nits */
+    /* TEST 5O's exit band made visible (bit 22, /data/ps5-fg/switches/exitdebug), holes only: green - carried on past
+     * the edge, A's sample kept; yellow - carried on, A's sample thrown out; orange - the band without the carry (it
+     * was refused, or noexitfix); blue - another hole, warped by A's own vectors ((1)) or filled */
+    if ((pc.hud_mask & 4194304u) != 0u && hole)
+        o.rgb = mix(o.rgb, (exitX ? (visA ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 1.0, 0.0)) : exitBand ? vec3(1.0, 0.5, 0.0)
+                                                                                             : vec3(0.0, 0.4, 1.0)) *
+                                (hdr() ? 166.0 : 255.0), 0.35);
     imageStore(outImg, p, bytes(o.rgb, b0.a));
 }
 #endif
@@ -959,7 +2029,9 @@ layout(std430, set = 0, binding = 3) buffer Keys { uint k[]; } keys;
 layout(std430, set = 0, binding = 4) readonly buffer Snap { uvec2 px[]; } snap;
 layout(std430, set = 0, binding = 5) buffer Tags { uint tag[16]; } tags;
 layout(set = 0, binding = 6, rgba8) uniform image2D outImg; // LSFG's generated frame: read, and the player written in
-const uint GUARD_BW = RW / 8u, GUARD_BH = RH / 8u; // 320 x 180 blocks of 8x8 render pixels
+const uint GUARD_BW = RW / 8u;                     // the masks' stride: up to 320 x 180 blocks of 8x8 render pixels
+uint guard_bw() { return (pc.rw + 7u) / 8u; }       // the live render's blocks
+uint guard_bh() { return (pc.rh + 7u) / 8u; }
 const uint GUARD_K0 = 0u, GUARD_K1 = 65536u;       // the two masks in the keys buffer
 const int GUARD_GROW = 6;                          // 48 render px: her outline moves with her vector between frames
 const uint GUARD_P = RN;                           // the records: the keys buffer's second half, one a render pixel
@@ -972,8 +2044,9 @@ uint gpack(vec2 m, bool ok, float a)
 }
 vec2 gvec(uint rec) { return (vec2(float(rec & 4095u), float((rec >> 12) & 4095u)) - 2048.0) / 8.0; }
 uint gslot() { return slot_of(pc.seq) * RN; }
-float gdepth(ivec2 q) { return uintBitsToFloat(snap.px[gslot() + uint(clamp(q.y, 0, int(RH) - 1)) * RW + uint(clamp(q.x, 0, int(RW) - 1))].y); }
-vec2 gmv(ivec2 q) { return unpackHalf2x16(snap.px[gslot() + uint(clamp(q.y, 0, int(RH) - 1)) * RW + uint(clamp(q.x, 0, int(RW) - 1))].x); }
+uint gidx(ivec2 q) { return gslot() + uint(clamp(q.y, 0, int(pc.rh) - 1)) * RW + uint(clamp(q.x, 0, int(pc.rw) - 1)); }
+float gdepth(ivec2 q) { return uintBitsToFloat(snap.px[gidx(q)].y); }
+vec2 gmv(ivec2 q) { return unpackHalf2x16(snap.px[gidx(q)].x); }
 void main()
 {
     /* only a fresh slot: frame j's own motion and depth (not a menu's left-over motion, not a camera cut) */
@@ -985,7 +2058,7 @@ void main()
             return;
         float dref = 0.0; /* reversed depth: larger = nearer. Where she stands: a row of points below the centre */
         for (int j = 0; j < 5; ++j)
-            dref = max(dref, gdepth(ivec2(int(float(RW) * (0.44 + 0.03 * float(j))), int(float(RH) * 0.62))));
+            dref = max(dref, gdepth(ivec2(int(float(pc.rw) * (0.44 + 0.03 * float(j))), int(float(pc.rh) * 0.62))));
         tags.tag[13] = floatBitsToUint(dref);
         return;
     }
@@ -996,7 +2069,7 @@ void main()
     if (pc.half_ == 1u)
     {
         const uvec2 b = gl_GlobalInvocationID.xy;
-        if (b.x >= GUARD_BW || b.y >= GUARD_BH)
+        if (b.x >= guard_bw() || b.y >= guard_bh())
             return;
         uint near = 0u;
         for (int j = 0; j < 16 && near == 0u; ++j)
@@ -1007,13 +2080,13 @@ void main()
     if (pc.half_ == 2u)
     {
         const ivec2 b = ivec2(gl_GlobalInvocationID.xy);
-        if (b.x >= int(GUARD_BW) || b.y >= int(GUARD_BH))
+        if (b.x >= int(guard_bw()) || b.y >= int(guard_bh()))
             return;
         uint any_ = 0u;
         for (int y = -GUARD_GROW; y <= GUARD_GROW && any_ == 0u; ++y)
             for (int x = -GUARD_GROW; x <= GUARD_GROW && any_ == 0u; ++x)
             {
-                const ivec2 q = clamp(b + ivec2(x, y), ivec2(0), ivec2(int(GUARD_BW) - 1, int(GUARD_BH) - 1));
+                const ivec2 q = clamp(b + ivec2(x, y), ivec2(0), ivec2(int(guard_bw()) - 1, int(guard_bh()) - 1));
                 any_ = keys.k[GUARD_K0 + uint(q.y) * GUARD_BW + uint(q.x)];
             }
         keys.k[GUARD_K1 + uint(b.y) * GUARD_BW + uint(b.x)] = any_;
@@ -1023,7 +2096,7 @@ void main()
     {
         /* one record per render pixel inside the grown mask (the pixels outside it are never read) */
         const ivec2 q0 = ivec2(gl_GlobalInvocationID.xy);
-        if (q0.x >= int(RW) || q0.y >= int(RH))
+        if (q0.x >= int(pc.rw) || q0.y >= int(pc.rh))
             return;
         if (keys.k[GUARD_K1 + uint(q0.y >> 3) * GUARD_BW + uint(q0.x >> 3)] == 0u)
             return;
@@ -1047,7 +2120,7 @@ void main()
         if (bd >= lim)
         {
             /* upright: 3 % of the screen lower is not much nearer (on a floor every row down is nearer; on a body not) */
-            const int dy = max(int(RH) * 3 / 100, 8);
+            const int dy = max(int(pc.rh) * 3 / 100, 8);
             bool ok = !(gdepth(bq + ivec2(0, dy)) > bd * 1.07);
             /* far background close by (a floor seen from above has none: that is not her) */
             if (ok)
@@ -1056,7 +2129,7 @@ void main()
                 for (int j = 0; j < 16 && !far_; ++j)
                 {
                     const float an = float(j & 7) * 0.7854 + float(j >> 3) * 0.39;
-                    const ivec2 q = bq + ivec2(round(vec2(cos(an), sin(an)) * (j < 8 ? 40.0 : 110.0) * (float(RW) / 2304.0)));
+                    const ivec2 q = bq + ivec2(round(vec2(cos(an), sin(an)) * (j < 8 ? 40.0 : 110.0) * (float(pc.rw) / 2304.0)));
                     far_ = gdepth(q) < bd * 0.75;
                 }
                 ok = far_;
@@ -1089,8 +2162,8 @@ void main()
      * standing behind the minimap is still drawn right up to it. */
     if (o.x >= 1320 && o.x < 2520 && o.y >= 30 && o.y < 170)
         return;
-    const vec2 r = (vec2(o) + 0.5) / S - 0.5; /* render coordinates */
-    const ivec2 ri = clamp(ivec2(round(r)), ivec2(0), ivec2(int(RW) - 1, int(RH) - 1));
+    const vec2 r = (vec2(o) + 0.5) / pc.s - 0.5; /* render coordinates */
+    const ivec2 ri = clamp(ivec2(round(r)), ivec2(0), ivec2(int(pc.rw) - 1, int(pc.rh) - 1));
     if (keys.k[GUARD_K1 + uint(ri.y >> 3) * GUARD_BW + uint(ri.x >> 3)] == 0u)
         return;
     /* the record here: her vector, and "this is her" (near, upright, far background close by) */
@@ -1100,7 +2173,7 @@ void main()
     const vec2 bm = gvec(here);
     /* where this point is in the current real frame (B): the same convention as the resolve's qB */
     const vec2 src = r - bm * (1.0 - pc.t);
-    const ivec2 si = clamp(ivec2(round(src)), ivec2(0), ivec2(int(RW) - 1, int(RH) - 1));
+    const ivec2 si = clamp(ivec2(round(src)), ivec2(0), ivec2(int(pc.rw) - 1, int(pc.rh) - 1));
     if (keys.k[GUARD_K1 + uint(si.y >> 3) * GUARD_BW + uint(si.x >> 3)] == 0u)
         return; /* no record there */
     const uint there = keys.k[GUARD_P + uint(si.y) * RW + uint(si.x)];
@@ -1114,7 +2187,7 @@ void main()
     if (length(gvec(there) - bm) > 1.5 + 0.15 * length(bm))
         return;
     const vec2 fsz = vec2(textureSize(frameB, 0));
-    const vec2 so = (src + 0.5) * S; /* 4K position */
+    const vec2 so = (src + 0.5) * pc.s; /* 4K position */
     if (any(lessThan(so, vec2(1.0))) || any(greaterThanEqual(so, fsz - 1.0)))
         return;
     /* opaque UI at this pixel in either real frame (the generated pixel shows one of them), or where "her" pixel
@@ -1127,45 +2200,818 @@ void main()
     const vec4 gen = imageLoad(outImg, o);
     imageStore(outImg, o, vec4(mix(gen.rgb, her.rgb, a), gen.a));
 }
-#elif PASS == 9 // ---------------- the hybrid: LSFG's UI pixels kept over FSR3's generated frame ----------------
-/* 2026-12-02 (owner: "build the hybrid"). LSFG works on the finished frames alone, so the game's UI - still or
- * animated - comes out clean; FSR3 and MOTION move pixels with the game's motion vectors, which describe the world,
- * not the UI. In hybrid mode (mvfg.inc, /data/ps5-fg-hybrid with Generator FSR3) LSFG generates first, this pass
- * saves its UI pixels (half_ 0 / 1: generation 0 / 1), FSR3 generates, and this pass puts them back (half_ 2 / 3).
- * UI = the game's own mark in its 8-bit display buffer (alpha 255 on everything it draws as UI; the world is 0, 85 or
- * 170 - mvfg.comp ui_px) in frame A or B, at the pixel or 2 px beside it (outlines, a small move). SDR only: 10-bit
- * buffers carry no mark. The saved words live in MOTION's snapshot buffer, which nothing reads while FSR3 runs. */
-layout(set = 0, binding = 0) uniform sampler2D frameA; // frame j-1
-layout(set = 0, binding = 1) uniform sampler2D frameB; // frame j
-layout(set = 0, binding = 2, rgba16f) uniform readonly image2D lvl0; // (not used)
-layout(std430, set = 0, binding = 3) readonly buffer Keys { uint k[]; } keys; // (not used)
-layout(std430, set = 0, binding = 4) buffer Save { uint w[]; } save;
-layout(std430, set = 0, binding = 5) readonly buffer Tags { uint tag[16]; } tags; // (not used)
-layout(set = 0, binding = 6, rgba8) uniform image2D outImg;
-bool ui_mark(sampler2D s, ivec2 q, ivec2 hi) { return texelFetch(s, clamp(q, ivec2(0), hi), 0).a >= 0.86; }
+#elif PASS == 9 // ---------------- the LSFG Guard (#153, Arctco): MOTION's Guard (PASS 8) with LPZ Framegen v1.2.1's head fix
+/* and HDR (LSFG's 10-bit views, the exact UI masks for the alpha mark). Dispatched for LSFG only (mvfg.inc
+ * lsfg_guard_record); MOTION keeps PASS 8 exactly as main has it. Its hud_mask bits are this pass's own (set by
+ * lsfg_guard_record): 1 sw 10-bit, 11 HDR output, 12 the exact masks, 14 the head fix. The hybrid that used this
+ * pass number is gone (owner, 2026-12-03). */
+/* 2026-12-02 (owner: "fix lossless"). LSFG generates the frame from the two real frames alone; on the player's head and
+ * hair its pixel-by-pixel guess flips from frame to frame (ghosting, flicker). After LSFG has written its generated
+ * frames, this pass finds the player with the game's own depth and motion (the snapshot pass 0 takes every block, as
+ * for MOTION) and, inside her outline, puts the CURRENT real frame moved by her own vector in place of LSFG's pixels.
+ * The idea and its tests follow LPZ Framegen's "Guard" (github.com/Lilpez/LPZ-Framegen, GPL-3.0, source/vg/
+ * vg_guard.comp): her depth taken where a third-person camera puts her, "near", "upright" (the point a little lower on
+ * the screen is not much nearer: a floor is), the same vector as its neighbourhood, far background close by.
+ * Five steps, one pipeline (pc.half_): 0 = her reference depth (one invocation, tags.tag[13]); 1 = a coarse mask of
+ * 8x8 render blocks holding something that near (keys, from GUARD_K0); 2 = that mask grown by GUARD_GROW blocks (keys,
+ * from GUARD_K1); 4 = one record per render pixel inside the mask (keys, from GUARD_P): her vector at the nearest
+ * point around, whether that point is "upright" with "far background close by", and how much of the pixel's 3x3
+ * neighbourhood is her; 3 = the generated frame at pc.t, from those records: blocks outside the mask are left as the
+ * generator made them (one read).
+ * 2026-12-02, v0.8: step 4 is new. Until then step 3 made every test itself (about 45 buffer reads) for each 4K pixel
+ * inside the mask, once per generated frame: on a PS5 Pro the Guard was MOTION's most expensive part (about 2 ms a
+ * real frame with the player close to the camera, 36 -> 38 fps without it). The tests now run once per render pixel
+ * and block; the count around the source point uses the vector found around that point, not around the generated
+ * pixel (the same on a body that moves as one).
+ * The keys buffer is MOTION's (its pass 1 clears both halves; the resolves have read them by now); MOTION does not
+ * run while LSFG generates. */
+layout(set = 0, binding = 0) uniform sampler2D frameA; // frame j-1 (t = 0)
+layout(set = 0, binding = 1) uniform sampler2D frameB; // frame j   (t = 1): the real frame the player is taken from
+layout(set = 0, binding = 2, rgba16f) uniform readonly image2D lvl0; // (MOTION's; not used here)
+layout(std430, set = 0, binding = 3) buffer Keys { uint k[]; } keys;
+layout(std430, set = 0, binding = 4) readonly buffer Snap { uvec2 px[]; } snap;
+layout(std430, set = 0, binding = 5) buffer Tags { uint tag[TAGS]; } tags;
+layout(set = 0, binding = 6, rgba8) uniform image2D outImg; // LSFG's generated frame: read, and the player written in
+layout(std430, set = 0, binding = 7) readonly buffer Masks { uint w[]; } masks; // the UI masks (PASS 11)
+const uint GUARD_BW = RW / 8u;                     // the masks' stride: up to 320 x 180 blocks of 8x8 render pixels
+uint guard_bw() { return (pc.rw + 7u) / 8u; }       // the live render's blocks
+uint guard_bh() { return (pc.rh + 7u) / 8u; }
+const uint GUARD_K0 = 0u, GUARD_K1 = 65536u;       // the two masks in the keys buffer
+const int GUARD_GROW = 6;                          // 48 render px: her outline moves with her vector between frames
+const uint GUARD_P = RN;                           // the records: the keys buffer's second half, one a render pixel
+const uint GUARD_OK = 1u << 24;                    // the record's point is upright, with far background close by
+/* a record: her vector in 1/8 render px (12 bits each, +-256 px), GUARD_OK, and 7 bits of "how much is her" */
+uint gpack(vec2 m, bool ok, float a)
+{
+    const ivec2 v = clamp(ivec2(round(m * 8.0)) + 2048, ivec2(0), ivec2(4095));
+    return uint(v.x) | (uint(v.y) << 12) | (ok ? GUARD_OK : 0u) | (uint(clamp(a, 0.0, 1.0) * 127.0 + 0.5) << 25);
+}
+vec2 gvec(uint rec) { return (vec2(float(rec & 4095u), float((rec >> 12) & 4095u)) - 2048.0) / 8.0; }
+uint gslot() { return slot_of(pc.seq) * RN; }
+uint gidx_rel(ivec2 q) { return uint(clamp(q.y, 0, int(pc.rh) - 1)) * RW + uint(clamp(q.x, 0, int(pc.rw) - 1)); }
+float gdepth(ivec2 q) { return uintBitsToFloat(snap.px[gslot() + gidx_rel(q)].y); }
+vec2 gmv(ivec2 q) { return unpackHalf2x16(snap.px[gslot() + gidx_rel(q)].x); }
+/* frame j-1's depth (A's), from its own slot: the resolve reads it there too */
+float gdepth_a(ivec2 q) { return uintBitsToFloat(snap.px[slot_of(pc.seq - 1u) * RN + gidx_rel(q)].y); }
+/* ---- 10-bit buffers (HDR output, LSFG only: hud_mask bit 1, 2026-12-02). When LSFG's own 10-bit path puts
+ * 2_10_10_10 descriptors on these views, bit 1 is clear and bit 11 alone says "HDR" (no alpha mark). With 10-bit
+ * the exact UI masks of both frames stand for the alpha mark (hud_mask bit 12). ---- */
+bool g10() { return (pc.hud_mask & 2u) != 0u; }
+vec4 gunpack(vec4 b)
+{
+    if (!g10())
+        return b;
+    const uvec4 u = uvec4(b * 255.0 + 0.5);
+    const uint w = u.r | (u.g << 8) | (u.b << 16) | (u.a << 24);
+    return vec4(float(w & 1023u), float((w >> 10) & 1023u), float((w >> 20) & 1023u), 0.0) / 1023.0 +
+           vec4(0.0, 0.0, 0.0, float(w >> 30));
+}
+vec4 genc(vec3 c, float a2)
+{
+    if (!g10())
+        return vec4(c, a2);
+    const uvec3 v = uvec3(clamp(c * 1023.0 + 0.5, vec3(0.0), vec3(1023.0)));
+    const uint w = v.r | (v.g << 10) | (v.b << 20) | (uint(clamp(a2 + 0.5, 0.0, 3.0)) << 30);
+    return vec4(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u), float(w >> 24)) / 255.0;
+}
+vec3 gtexel(sampler2D s, ivec2 q) { return gunpack(texelFetch(s, clamp(q, ivec2(0), textureSize(s, 0) - 1), 0)).rgb; }
+vec3 s4k(sampler2D s, vec2 p)
+{
+    const vec2 fsz = vec2(textureSize(s, 0));
+    if (!g10())
+        return textureLod(s, (p + 0.5) / fsz, 0.0).rgb;
+    const ivec2 i = ivec2(floor(p));
+    const vec2 f = p - vec2(i);
+    return mix(mix(gtexel(s, i), gtexel(s, i + ivec2(1, 0)), f.x), mix(gtexel(s, i + ivec2(0, 1)), gtexel(s, i + ivec2(1, 1)), f.x),
+               f.y);
+}
+bool gmask(uint frame, ivec2 q)
+{
+    q = clamp(q, ivec2(0), ivec2(int(OW) - 1, int(OH) - 1));
+    return ((masks.w[slot_of(frame) * 2u * MN + uint(q.y) * MW + uint(q.x >> 5)] >> uint(q.x & 31)) & 1u) != 0u;
+}
+bool gmasks_on()
+{
+    return (pc.hud_mask & 4096u) != 0u && tags.tag[UIM_TAG + slot_of(pc.seq)] == pc.seq &&
+           tags.tag[UIM_TAG + slot_of(pc.seq - 1u)] == pc.seq - 1u;
+}
+bool uimark(bool b, vec2 p)
+{
+    if ((pc.hud_mask & (2u | 2048u)) != 0u)
+    {
+        if (!gmasks_on())
+            return false;
+        const uint f = b ? pc.seq : pc.seq - 1u;
+        const ivec2 i = ivec2(floor(p));
+        return gmask(f, i) || gmask(f, i + ivec2(1, 0)) || gmask(f, i + ivec2(0, 1)) || gmask(f, i + ivec2(1, 1));
+    }
+    const ivec2 q = ivec2(round(p));
+    return (b ? texelFetch(frameB, clamp(q, ivec2(0), textureSize(frameB, 0) - 1), 0)
+              : texelFetch(frameA, clamp(q, ivec2(0), textureSize(frameA, 0) - 1), 0)).a >= 0.784;
+}
+float her_part(vec2 r, ivec2 ri, out vec3 her)
+{
+    her = vec3(0.0);
+    const uint here = keys.k[GUARD_P + uint(ri.y) * RW + uint(ri.x)];
+    if ((here & GUARD_OK) == 0u)
+        return 0.0;
+    const vec2 bm = gvec(here);
+    const vec2 src = r - bm * (1.0 - pc.t);
+    const ivec2 si = clamp(ivec2(round(src)), ivec2(0), ivec2(int(pc.rw) - 1, int(pc.rh) - 1));
+    if (keys.k[GUARD_K1 + uint(si.y >> 3) * GUARD_BW + uint(si.x >> 3)] == 0u)
+        return 0.0;
+    const uint there = keys.k[GUARD_P + uint(si.y) * RW + uint(si.x)];
+    const float a = float(there >> 25) / 127.0;
+    if (a <= 0.0)
+        return 0.0;
+    if (length(gvec(there) - bm) > 1.5 + 0.15 * length(bm))
+        return 0.0;
+    const vec2 fsz = vec2(textureSize(frameB, 0));
+    const vec2 so = (src + 0.5) * pc.s;
+    if (any(lessThan(so, vec2(1.0))) || any(greaterThanEqual(so, fsz - 1.0)))
+        return 0.0;
+    if (uimark(true, so - 0.5))
+        return 0.0;
+    her = s4k(frameB, so - 0.5);
+    return a;
+}
+/* ---- the head fix (LPZ Framegen v1.2.1's per-pixel check on her outline and around her, SDR + HDR) ---- */
+const uint GUARD_HEADFIX = 1u << 14;
+bool in_box(sampler2D s, vec2 p, vec3 G)
+{
+    const float TOL = 0.045;
+    vec3 mn = vec3(1.0), mx = vec3(0.0);
+    for (int j = 0; j < 9; ++j)
+    {
+        const vec3 c = s4k(s, p + vec2(float(j % 3 - 1), float(j / 3 - 1)) * 1.5);
+        mn = min(mn, c);
+        mx = max(mx, c);
+    }
+    return all(greaterThanEqual(G, mn - TOL)) && all(lessThanEqual(G, mx + TOL));
+}
+vec2 gfollow(vec2 r, vec2 m, out ivec2 sp, out bool ok)
+{
+    const ivec2 lm = ivec2(int(pc.rw) - 1, int(pc.rh) - 1);
+    sp = clamp(ivec2(round(r)), ivec2(0), lm);
+    for (int j = 0; j < 3; ++j)
+    {
+        sp = clamp(ivec2(round(r - m * (1.0 - pc.t))), ivec2(0), lm);
+        m = gmv(sp);
+    }
+    ok = length(r - m * (1.0 - pc.t) - vec2(sp)) <= 1.5;
+    return m;
+}
+bool head_fix(ivec2 o, vec2 r, ivec2 ri, vec3 G, out vec3 res)
+{
+    res = G;
+    const ivec2 osz = imageSize(outImg);
+    if (o.x > osz.x / 4 && o.x < osz.x * 3 / 4 && o.y > osz.y * 11 / 20)
+        return false; /* LPZ's car zone */
+    const float e = float(pc.rw) / 2304.0;
+    const vec2 m0 = gmv(ri);
+    const float d00 = gdepth(ri);
+    const float rr0 = clamp(length(m0) + 6.0, 6.0, 160.0);
+    bool near_ = false;
+    for (int j = 0; j < 12 && !near_; ++j)
+    {
+        const float an = float(j & 3) * 1.5708 + 0.785 + float(j >> 2) * 0.39;
+        const float rj = j < 4 ? rr0 : (j < 8 ? 12.0 : 56.0) * e;
+        const ivec2 q = ivec2(round(r + vec2(cos(an), sin(an)) * rj));
+        const float dq = gdepth(q), rel = length(gmv(q) - m0);
+        near_ = (rel > 2.0 + 0.2 * length(m0) && (j < 8 || rel * 0.8 + 6.0 > rj)) || dq > d00 * 1.6 + 1e-6 ||
+                d00 > dq * 1.6 + 1e-6;
+    }
+    if (!near_)
+        return false;
+    ivec2 sa;
+    bool oka;
+    const vec2 ma = gfollow(r, m0, sa, oka);
+    const float da = gdepth(sa);
+    float bd = -1.0;
+    vec2 mb = vec2(0.0);
+    for (int j = 0; j < 12; ++j)
+    {
+        const float an = float(j & 3) * 1.5708 + float(j >> 2) * 0.5236;
+        const float rj = (j < 4 ? 4.0 : j < 8 ? 9.0 : 18.0) * e;
+        const ivec2 q = ri + ivec2(round(vec2(cos(an), sin(an)) * rj));
+        const float dq = gdepth(q);
+        if (dq > bd)
+        {
+            bd = dq;
+            mb = gmv(q);
+        }
+    }
+    vec2 mh = ma;
+    float dh = da;
+    if (bd > da * 1.1 + 1e-6 || !oka)
+    {
+        ivec2 sb;
+        bool okb;
+        mb = gfollow(r, mb, sb, okb);
+        const float db = gdepth(sb);
+        if (okb && (db > da || !oka))
+        {
+            mh = mb;
+            dh = db;
+        }
+    }
+    const vec2 cr = r - mh * (1.0 - pc.t), pr = r + mh * pc.t;
+    const vec2 co = (cr + 0.5) * pc.s - 0.5, po = (pr + 0.5) * pc.s - 0.5;
+    const vec2 OS = vec2(osz), RL = vec2(float(pc.rw) - 1.0, float(pc.rh) - 1.0);
+    bool c_ok = length(gmv(ivec2(round(cr))) - mh) < 1.0 + 0.1 * length(mh);
+    bool p_ok = tags.tag[slot_of(pc.seq - 1u)] == pc.seq - 1u && gdepth_a(ivec2(round(pr))) <= dh * 1.15 + 1e-5;
+    c_ok = c_ok && all(greaterThanEqual(co, vec2(1.0))) && all(lessThan(co, OS - 2.0)) &&
+           all(greaterThanEqual(cr, vec2(0.0))) && all(lessThan(cr, RL)) && !uimark(true, co);
+    p_ok = p_ok && all(greaterThanEqual(po, vec2(1.0))) && all(lessThan(po, OS - 2.0)) &&
+           all(greaterThanEqual(pr, vec2(0.0))) && all(lessThan(pr, RL)) && !uimark(false, po);
+    if (!(c_ok || p_ok))
+        return false;
+    if ((c_ok && in_box(frameB, co, G)) || (p_ok && in_box(frameA, po, G)))
+        return false;
+    if (in_box(frameB, vec2(o), G) && in_box(frameA, vec2(o), G))
+        return false;
+    const vec3 cs = s4k(frameB, co), ps = s4k(frameA, po);
+    res = c_ok ? cs : ps;
+    if (c_ok && p_ok)
+    {
+        const ivec2 ci = ivec2(round(cr));
+        const float d0 = gdepth(ci);
+        int flips = 0;
+        for (int j = 0; j < 4; ++j)
+        {
+            const float dq = gdepth(ci + ivec2(j == 0 ? 1 : j == 1 ? -1 : 0, j == 2 ? 1 : j == 3 ? -1 : 0));
+            if (dq > d0 * 1.3 + 1e-6 || d0 > dq * 1.3 + 1e-6)
+                flips++;
+        }
+        if (flips >= 3)
+            res = (cs + ps) * 0.5;
+    }
+    return true;
+}
 void main()
 {
-    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    const ivec2 osz = imageSize(outImg);
-    if (p.x >= osz.x || p.y >= osz.y)
+    /* only a fresh slot: frame j's own motion and depth (not a menu's left-over motion, not a camera cut) */
+    if (tags.tag[slot_of(pc.seq)] != pc.seq)
         return;
-    const uint g = pc.half_ & 1u;
-    const uint idx = g * uint(osz.x * osz.y) + uint(p.y * osz.x + p.x);
-    if (pc.half_ < 2u)
+    if (pc.half_ == 0u)
     {
-        const ivec2 hi = osz - 1;
-        bool ui = false;
-        for (int j = 0; j < 5 && !ui; ++j)
-        {
-            const ivec2 q = p + (j == 0 ? ivec2(0) : ivec2(j == 1 ? 2 : j == 2 ? -2 : 0, j == 3 ? 2 : j == 4 ? -2 : 0));
-            ui = ui_mark(frameA, q, hi) || ui_mark(frameB, q, hi);
-        }
-        /* a saved UI pixel never packs to 0 (its alpha byte is forced to 255); 0 = not UI */
-        save.w[idx] = ui ? packUnorm4x8(vec4(imageLoad(outImg, p).rgb, 1.0)) : 0u;
+        if (gl_GlobalInvocationID.x != 0u || gl_GlobalInvocationID.y != 0u)
+            return;
+        float dref = 0.0; /* reversed depth: larger = nearer. Where she stands: a row of points below the centre */
+        for (int j = 0; j < 5; ++j)
+            dref = max(dref, gdepth(ivec2(int(float(pc.rw) * (0.44 + 0.03 * float(j))), int(float(pc.rh) * 0.62))));
+        tags.tag[13] = floatBitsToUint(dref);
         return;
     }
-    const uint v = save.w[idx];
-    if (v != 0u)
-        imageStore(outImg, p, vec4(unpackUnorm4x8(v).rgb, imageLoad(outImg, p).a));
+    const float dref = uintBitsToFloat(tags.tag[13]);
+    const float lim = dref * 0.6;
+    if (!(dref > 0.0))
+        return;
+    if (pc.half_ == 1u)
+    {
+        const uvec2 b = gl_GlobalInvocationID.xy;
+        if (b.x >= guard_bw() || b.y >= guard_bh())
+            return;
+        uint near = 0u;
+        for (int j = 0; j < 16 && near == 0u; ++j)
+            near = gdepth(ivec2(b * 8u) + ivec2((j & 3) * 2 + 1, (j >> 2) * 2 + 1)) >= lim ? 1u : 0u;
+        keys.k[GUARD_K0 + b.y * GUARD_BW + b.x] = near;
+        return;
+    }
+    if (pc.half_ == 2u)
+    {
+        const ivec2 b = ivec2(gl_GlobalInvocationID.xy);
+        if (b.x >= int(guard_bw()) || b.y >= int(guard_bh()))
+            return;
+        uint any_ = 0u;
+        for (int y = -GUARD_GROW; y <= GUARD_GROW && any_ == 0u; ++y)
+            for (int x = -GUARD_GROW; x <= GUARD_GROW && any_ == 0u; ++x)
+            {
+                const ivec2 q = clamp(b + ivec2(x, y), ivec2(0), ivec2(int(guard_bw()) - 1, int(guard_bh()) - 1));
+                any_ = keys.k[GUARD_K0 + uint(q.y) * GUARD_BW + uint(q.x)];
+            }
+        keys.k[GUARD_K1 + uint(b.y) * GUARD_BW + uint(b.x)] = any_;
+        return;
+    }
+    if (pc.half_ == 4u)
+    {
+        /* one record per render pixel inside the grown mask (the pixels outside it are never read) */
+        const ivec2 q0 = ivec2(gl_GlobalInvocationID.xy);
+        if (q0.x >= int(pc.rw) || q0.y >= int(pc.rh))
+            return;
+        if (keys.k[GUARD_K1 + uint(q0.y >> 3) * GUARD_BW + uint(q0.x >> 3)] == 0u)
+            return;
+        /* the nearest point around: her depth and her vector there (a dotted hair edge moves with her) */
+        float bd = -1.0;
+        vec2 bm = vec2(0.0);
+        ivec2 bq = q0;
+        for (int j = 0; j < 9; ++j)
+        {
+            const ivec2 q = q0 + (j == 0 ? ivec2(0) : j < 5 ? ivec2(j == 1 ? 3 : j == 2 ? -3 : 0, j == 3 ? 3 : j == 4 ? -3 : 0)
+                                                         : ivec2((j & 1) == 1 ? 7 : -7, j < 7 ? 7 : -7));
+            const float dq = gdepth(q);
+            if (dq > bd)
+            {
+                bd = dq;
+                bm = gmv(q);
+                bq = q;
+            }
+        }
+        uint rec = 0u;
+        if (bd >= lim)
+        {
+            /* upright: 3 % of the screen lower is not much nearer (on a floor every row down is nearer; on a body not) */
+            const int dy = max(int(pc.rh) * 3 / 100, 8);
+            bool ok = !(gdepth(bq + ivec2(0, dy)) > bd * 1.07);
+            /* far background close by (a floor seen from above has none: that is not her) */
+            if (ok)
+            {
+                bool far_ = false;
+                for (int j = 0; j < 16 && !far_; ++j)
+                {
+                    const float an = float(j & 7) * 0.7854 + float(j >> 3) * 0.39;
+                    const ivec2 q = bq + ivec2(round(vec2(cos(an), sin(an)) * (j < 8 ? 40.0 : 110.0) * (float(pc.rw) / 2304.0)));
+                    far_ = gdepth(q) < bd * 0.75;
+                }
+                ok = far_;
+            }
+            /* how much of this pixel's neighbourhood is her: near, and moving with that vector */
+            const float tolm = 1.5 + 0.15 * length(bm);
+            int n = 0;
+            for (int j = 0; j < 9; ++j)
+            {
+                const ivec2 q = q0 + ivec2(j % 3 - 1, j / 3 - 1);
+                if (gdepth(q) >= lim && length(gmv(q) - bm) <= tolm)
+                    n++;
+            }
+            rec = gpack(bm, ok, smoothstep(3.0, 6.0, float(n)));
+        }
+        keys.k[GUARD_P + uint(q0.y) * RW + uint(q0.x)] = rec;
+        return;
+    }
+    /* half_ 3: the generated frame at time pc.t */
+    const ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 osz = imageSize(outImg);
+    if (o.x >= osz.x || o.y >= osz.y)
+        return;
+    /* 2026-12-02: never over the HUD. The HUD has no depth of its own: with a wall or a roof near the camera behind
+     * it (near, upright, sky beside it: "her" by every test), the Guard wrote the real frame, moved by the wall's
+     * vector, over the compass - its letters and markers slid along with the wall between two real frames (13.00
+     * captures in a fast pan: the S 60 px beside its place in each generated frame, a marker cut in half). The
+     * compass bar (its letters and its line are see-through) is left to the generator; so is any opaque UI, by the
+     * game's alpha (below, 8-bit buffers) - the minimap's panel and the markers on its rim are that, so the player
+     * standing behind the minimap is still drawn right up to it. */
+    if (o.x >= 1320 && o.x < 2520 && o.y >= 30 && o.y < 170)
+        return;
+    const vec2 r = (vec2(o) + 0.5) / pc.s - 0.5; /* render coordinates */
+    const ivec2 ri = clamp(ivec2(round(r)), ivec2(0), ivec2(int(pc.rw) - 1, int(pc.rh) - 1));
+    if (keys.k[GUARD_K1 + uint(ri.y >> 3) * GUARD_BW + uint(ri.x >> 3)] == 0u)
+        return;
+    /* opaque UI at this pixel in either real frame (8-bit: alpha mark; 10-bit: exact UI masks): left alone */
+    if (uimark(false, vec2(o)) || uimark(true, vec2(o)))
+        return;
+    const vec4 gen = gunpack(imageLoad(outImg, o));
+    vec3 her;
+    const float a = her_part(r, ri, her);
+    vec3 G = mix(gen.rgb, her, a);
+    /* LSFG: the head fix on her outline (part her) and around her - after the silhouette */
+    vec3 fixed_;
+    if ((pc.hud_mask & GUARD_HEADFIX) != 0u && a < 0.999 && head_fix(o, r, ri, G, fixed_))
+        G = fixed_;
+    if (a > 0.0 || G != gen.rgb)
+        imageStore(outImg, o, genc(G, gen.a));
+}
+#elif PASS == 11 // ---------------- UI mask (#138's pass 10): the game's UI layer (frame j+1's, live) -> 1 bit a pixel, slot j+1 ---------
+layout(set = 0, binding = 0) uniform texture2D ui_tex; // the game's UI layer through its own descriptor (mvview's view)
+layout(std430, set = 0, binding = 1) writeonly buffer Masks { uint w[]; } masks;
+layout(std430, set = 0, binding = 2) buffer Tags { uint tag[TAGS]; } tags;
+void main()
+{
+    /* one invocation per 32 pixels of a row: one mask word, no atomics, nothing to clear */
+    const uvec2 g = gl_GlobalInvocationID.xy;
+    if (g.x >= MW || g.y >= OH)
+        return;
+    /* not the 3840x2160 layer (a descriptor that is not the UI's): no mask, and the slot keeps its old tag */
+    const ivec2 sz = textureSize(ui_tex, 0);
+    if (g.x == 0u && g.y == 0u)
+    {
+        tags.tag[19] = (uint(sz.x) << 16) | (uint(sz.y) & 0xffffu); /* diagnostics: what the view is */
+        tags.tag[20] = pc.seq + 1u;                                 /* and that the pass ran on the GPU */
+    }
+    if (sz != ivec2(int(OW), int(OH)))
+        return;
+    uint bits = 0u, opaque = 0u;
+    for (uint i = 0u; i < 32u; ++i)
+    {
+        const float a = texelFetch(ui_tex, ivec2(int(g.x * 32u + i), int(g.y)), 0).a;
+        if (a > 0.5 / 255.0)
+            bits |= 1u << i;
+        if (a >= 250.0 / 255.0)
+            opaque |= 1u << i;
+    }
+    const uint slot = slot_of(pc.seq + 1u);
+    masks.w[slot * 2u * MN + g.y * MW + g.x] = bits;
+    masks.w[(slot * 2u + 1u) * MN + g.y * MW + g.x] = opaque;
+    /* the self-check's grid points in this 32-px run (at most one: they are 60 px apart): the layer's colour there */
+    if (g.y >= 16u && (g.y - 16u) % 33u == 0u && (g.y - 16u) / 33u < 64u)
+    {
+        const uint x0 = g.x * 32u, c = x0 >= 30u ? (x0 - 30u + 59u) / 60u : 0u, cx = 30u + 60u * c;
+        if (c < 64u && cx < x0 + 32u)
+            masks.w[SAMP_OFF + slot * 4096u + ((g.y - 16u) / 33u) * 64u + c] =
+                packUnorm4x8(texelFetch(ui_tex, ivec2(int(cx), int(g.y)), 0));
+    }
+    if (g.x == 0u && g.y == 0u)
+        tags.tag[UIM_TAG + slot] = pc.seq + 1u;
+}
+#elif PASS == 12 || PASS == 13 // -------- UI motion (#163's 11 / 12): how each 32x32 tile of B's UI moved since A (2026-12-02) --------
+/* PASS 12 is the same on FSR3's vectors (fsr3.inc: its own ring, MOTION's snapshot is not taken there) */
+/* half_ 0, one invocation per tile: B's UI there (mask plane 0) either stayed (the HUD) or moved with the world under
+ * it (prompts and markers over their objects: uimo captures 1-2, all 4 frame pairs - the HUD exactly still, the KNOCK
+ * prompt within 0.6 px of frame j's vectors under it, 40+ px from the nearest object's). Candidates: zero, and the
+ * world's motion at 5 points of the tile (frame j's vectors: B's place minus A's = -1.5 m). Each is scored by how many
+ * pixels of B's mask disagree with A's mask moved by it, over the tile and 32 px around it (an element's outline is
+ * then in view). MOVING: a candidate that is not zero, fits (disagreeing pixels <= 1/8 of B's) and halves zero's
+ * count; zero best (ties too): STILL; otherwise UNSURE. STILL and UNSURE are held as before. Then the tile's lists
+ * are cleared. half_ 1: each MOVING tile enters itself in the lists of the tiles its pixels land on at the block's
+ * times, and of those they were on in A (the resolve finds them there). No local arrays: a dynamically indexed one
+ * crashed the console's compiler once. */
+layout(std430, set = 0, binding = 0) buffer Masks { uint w[]; } masks;
+#if PASS == 13
+/* frame j's vectors in FSR3's ring (fi_mv_prep, g_fsr3_dm[j % 3]): 1280 x 720, xy = 1.5 m of the nearest of each 2 x 2
+ * render texels (4K px), tagged at 12 + slot - with its stale / cut mark, which then fails the check (held) */
+layout(set = 0, binding = 1) uniform texture2D dm;
+#else
+layout(std430, set = 0, binding = 1) readonly buffer Snap { uvec2 px[]; } snap;
+#endif
+layout(std430, set = 0, binding = 2) buffer Tags { uint tag[TAGS]; } tags;
+bool masks_for(uint frame) { return tags.tag[UIM_TAG + slot_of(frame)] == frame; }
+bool vectors_for(uint frame) { return tags.tag[(PASS == 13 ? 12u : 0u) + slot_of(frame)] /* #163: its second pass (12 there, 13 here) reads FSR3's frame tags */ == frame; }
+uint mword(uint base, int y, int wx)
+{
+    return (y >= 0 && y < int(OH) && wx >= 0 && wx < int(MW)) ? masks.w[base + uint(y) * MW + uint(wx)] : 0u;
+}
+/* the mask bits of pixels x0 .. x0 + 31 of row y (bit i = pixel x0 + i; outside the screen: none) */
+uint mrow(uint base, int y, int x0)
+{
+    const int wi = x0 >> 5, s = x0 & 31;
+    const uint lo = mword(base, y, wi);
+    return s == 0 ? lo : (lo >> uint(s)) | (mword(base, y, wi + 1) << uint(32 - s));
+}
+/* pixels of B's mask (base bB) that A's (base bA), moved by d, does not explain - and the other way round - over the
+ * tile at o and 32 px around it */
+uint misfit(uint bB, uint bA, ivec2 o, vec2 d)
+{
+    const ivec2 di = ivec2(round(d));
+    uint n = 0u;
+    for (int y = o.y - 32; y < o.y + 64; ++y)
+        for (int wx = (o.x >> 5) - 1; wx <= (o.x >> 5) + 1; ++wx)
+            n += uint(bitCount(mword(bB, y, wx) ^ mrow(bA, y - di.y, wx * 32 - di.x)));
+    return n;
+}
+/* B's UI pixels over the tile at o and 32 px around it (what misfit compares) */
+uint window_pop(uint bB, ivec2 o)
+{
+    uint pop = 0u;
+    for (int y = o.y - 32; y < o.y + 64; ++y)
+        for (int wx = (o.x >> 5) - 1; wx <= (o.x >> 5) + 1; ++wx)
+            pop += uint(bitCount(mword(bB, y, wx)));
+    return pop;
+}
+/* candidate k (1..5): the world's motion at one of 5 points of the tile (frame j's vectors) */
+/* the world's motion at 4K point q (B's place minus A's), and how near the surface there is (larger = nearer: MOTION's
+ * reversed-Z depth, FSR3's nearness of the farthest render texel of the cell) */
+/* (live render size, #157: MOTION's snapshot holds pc.rw x pc.rh at the ring's stride RW, scale pc.s = 3840 / pc.rw;
+ * FSR3's dm is always 1280 x 720 over the 4K screen, 3 px a cell, vectors in 4K px - fi_mv_prep.comp) */
+vec2 world_at(vec2 q)
+{
+#if PASS == 13
+    return -texelFetch(dm, clamp(ivec2(q / 3.0), ivec2(0), ivec2(1279, 719)), 0).xy;
+#else
+    const ivec2 r = clamp(ivec2(q / pc.s), ivec2(0), ivec2(pc.rw - 1u, pc.rh - 1u));
+    return -pc.s * unpackHalf2x16(snap.px[slot_of(pc.seq) * RN + uint(r.y) * RW + uint(r.x)].x);
+#endif
+}
+float nearness_at(vec2 q)
+{
+#if PASS == 13
+    return texelFetch(dm, clamp(ivec2(q / 3.0), ivec2(0), ivec2(1279, 719)), 0).w;
+#else
+    const ivec2 r = clamp(ivec2(q / pc.s), ivec2(0), ivec2(pc.rw - 1u, pc.rh - 1u));
+    return uintBitsToFloat(snap.px[slot_of(pc.seq) * RN + uint(r.y) * RW + uint(r.x)].y);
+#endif
+}
+vec2 world_d(ivec2 o, int k)
+{
+    return world_at(vec2(o) + (k == 5 ? vec2(16.0) : vec2((k & 1) != 0 ? 8.0 : 24.0, (k & 2) != 0 ? 8.0 : 24.0)));
+}
+/* the misfit over the tile's own columns and 8 rows above and below (the local search's cheap steps) */
+uint misfit_core(uint bB, uint bA, ivec2 o, vec2 d)
+{
+    const ivec2 di = ivec2(round(d));
+    uint n = 0u;
+    for (int y = o.y - 8; y < o.y + 40; ++y)
+        n += uint(bitCount(mword(bB, y, o.x >> 5) ^ mrow(bA, y - di.y, o.x - di.x)));
+    return n;
+}
+/* the sum of the bit positions set in w (0..31 each) */
+uint bitpos_sum(uint w)
+{
+    return uint(bitCount(w & 0xaaaaaaaau)) + 2u * uint(bitCount(w & 0xccccccccu)) + 4u * uint(bitCount(w & 0xf0f0f0f0u)) +
+           8u * uint(bitCount(w & 0xff00ff00u)) + 16u * uint(bitCount(w & 0xffff0000u));
+}
+/* a small element alone around the tile - its own motion from its shape (centre of B's pixels minus A's): B over 256
+ * rows x 288 px around the tile, A over the same moved back by g (the best guess so far); false unless the element is
+ * wholly inside both (8 px of empty border all round) with similar pixel counts */
+bool element_motion(uint bB, uint bA, ivec2 o, ivec2 g, out vec2 d)
+{
+    d = vec2(0.0);
+    const int y0 = o.y - 112, w0 = (o.x >> 5) - 4;
+    int nB = 0, nA = 0, xB = 0, yB = 0, xA = 0, yA = 0; /* window coordinates (A's moved back by g) */
+    bool edge = false;
+    for (int r = 0; r < 256; ++r)
+    {
+        const int y = y0 + r;
+        for (int i = 0; i < 9; ++i)
+        {
+            const uint wb = mword(bB, y, w0 + i), wa = mrow(bA, y - g.y, (w0 + i) * 32 - g.x);
+            const uint border = (r < 8 || r >= 248) ? 0xffffffffu : (i == 0 ? 0x000000ffu : (i == 8 ? 0xff000000u : 0u));
+            edge = edge || ((wb | wa) & border) != 0u;
+            const int cb = bitCount(wb), ca = bitCount(wa), px = (w0 + i) * 32;
+            nB += cb;
+            nA += ca;
+            xB += px * cb + int(bitpos_sum(wb));
+            xA += px * ca + int(bitpos_sum(wa));
+            yB += y * cb;
+            yA += y * ca;
+        }
+    }
+    if (edge || nB < 8 || nA < 8 || abs(nB - nA) * 4 > max(nB, nA))
+        return false;
+    d = vec2(float(xB) / float(nB) - float(xA) / float(nA), float(yB) / float(nB) - float(yA) / float(nA)) + vec2(g);
+    return true;
+}
+/* one candidate motion: the best so far (against zero's count) and the best of all tried (where the search starts) */
+void consider(uint bB, uint bA, ivec2 o, vec2 d, inout uint best, inout vec2 best_d, inout uint near_m,
+              inout vec2 near_d, inout bool tried)
+{
+    if (length(d) < 1.0)
+        return;
+    tried = true;
+    const uint m = misfit(bB, bA, o, d);
+    if (m < near_m)
+    {
+        near_m = m;
+        near_d = d;
+    }
+    if (m < best)
+    {
+        best = m;
+        best_d = d;
+    }
+}
+void tl_push(uint list, uint dst, uint t)
+{
+    for (uint k = 0u; k < TL_K; ++k)
+        if (atomicCompSwap(masks.w[TL_OFF + (list * TN + dst) * TL_K + k], TL_NONE, t) == TL_NONE)
+            return;
+    atomicAdd(tags.tag[UIMO_TAG + 1u], 1u); /* full: those pixels are held (counted for the log) */
+}
+/* every tile that holds a pixel p whose B place floor(p + 0.5 + s) is in the tile at o + s (o here = the tile's corner
+ * minus s): p in [o - 0.5, o + 31.5) - at most 2 x 2 tiles. Was 1 px of margin each side: up to 3 x 3, and lists of
+ * 8 overflowed (console 2026-12-02: 49-78 per 2400 blocks, those pixels held) */
+void tl_box(uint list, vec2 o, uint t)
+{
+    const ivec2 a = ivec2(floor((o - 0.5) / 32.0)), b = ivec2(floor((o + 31.5) / 32.0));
+    for (int y = max(a.y, 0); y <= min(b.y, int(TY) - 1); ++y)
+        for (int x = max(a.x, 0); x <= min(b.x, int(TX) - 1); ++x)
+            tl_push(list, uint(y) * TX + uint(x), t);
+}
+void main()
+{
+    const uvec2 g = gl_GlobalInvocationID.xy;
+    if (g.x >= TX || g.y >= TY)
+        return;
+    const uint T = g.y * TX + g.x;
+    const ivec2 o = ivec2(g) * 32;
+    if (pc.half_ == 1u)
+    {
+        if (tags.tag[UIMO_TAG] != pc.seq)
+            return;
+        if (T == 0u)
+            tags.tag[UIMO_TAG + 6u] = pc.seq; /* the next block's half 0: the states in TM are this block's */
+        uint state = masks.w[TM_OFF + 2u * T + 1u];
+        /* the neighbour vote (2026-12-02, console: a prompt tore in turns - 1 tile in 5 of moving UI was UNSURE in a
+         * block, held while the rest of the element moved): an UNSURE tile tries its MOVING neighbours' motions (the
+         * same element, the right motion where the world's vectors under this tile are another surface's) and moves
+         * with the best if it explains B's mask well enough (1/4 of its pixels, and better than zero). Neighbours
+         * promoted meanwhile may be read either way: a motion read before it is written is zero, skipped. */
+        if (state == TS_UNSURE)
+        {
+            const uint bB = slot_of(pc.seq) * 2u * MN, bA = slot_of(pc.seq - 1u) * 2u * MN;
+            const uint pop = window_pop(bB, o), mis0 = misfit(bB, bA, o, vec2(0.0));
+            uint best = mis0;
+            vec2 best_d = vec2(0.0);
+            for (int k = 0; k < 9; ++k)
+            {
+                const ivec2 n = ivec2(g) + ivec2(k % 3 - 1, k / 3 - 1);
+                if (k == 4 || n.x < 0 || n.y < 0 || n.x >= int(TX) || n.y >= int(TY))
+                    continue;
+                const uint N = uint(n.y) * TX + uint(n.x);
+                if (masks.w[TM_OFF + 2u * N + 1u] != TS_MOVING)
+                    continue;
+                const vec2 d = unpackHalf2x16(masks.w[TM_OFF + 2u * N]);
+                if (length(d) < 1.0)
+                    continue;
+                const uint m = misfit(bB, bA, o, d);
+                if (m < best)
+                {
+                    best = m;
+                    best_d = d;
+                }
+            }
+            if (best_d != vec2(0.0) && best <= max(16u, pop / 4u))
+            {
+                masks.w[TM_OFF + 2u * T] = packHalf2x16(best_d);
+                masks.w[TM_OFF + 2u * T + 1u] = TS_MOVING;
+                state = TS_MOVING;
+                atomicAdd(tags.tag[UIMO_TAG + 2u], 1u);           /* moving */
+                atomicAdd(tags.tag[UIMO_TAG + 4u], 0xffffffffu);  /* no longer unsure */
+                atomicAdd(tags.tag[UIMO_TAG + 7u], 1u);           /* rescued */
+            }
+        }
+        if (state != TS_MOVING)
+            return;
+        const vec2 d = unpackHalf2x16(masks.w[TM_OFF + 2u * T]);
+        for (uint h = 0u; h < pc.ntimes && h < 2u; ++h)
+            tl_box(h, vec2(o) - (1.0 - (h == 0u ? pc.t0 : pc.t1)) * d, T);
+        tl_box(2u, vec2(o) - d, T);
+        return;
+    }
+    /* this tile in the previous block (its half 1 wrote tag 28): MOVING then, its motion is a candidate now, and a
+     * looser fit keeps it moving - an element does not stop in one frame while the world under it moves on */
+    const bool had = tags.tag[UIMO_TAG + 6u] == pc.seq - 1u && masks.w[TM_OFF + 2u * T + 1u] == TS_MOVING;
+    const vec2 had_d = had ? unpackHalf2x16(masks.w[TM_OFF + 2u * T]) : vec2(0.0);
+    for (uint k = 0u; k < 3u * TL_K; ++k)
+        masks.w[TL_OFF + ((k / TL_K) * TN + T) * TL_K + k % TL_K] = TL_NONE;
+    uint state = TS_NONE;
+    vec2 best_d = vec2(0.0);
+    if (masks_for(pc.seq) && masks_for(pc.seq - 1u) && vectors_for(pc.seq))
+    {
+        const uint bB = slot_of(pc.seq) * 2u * MN, bA = slot_of(pc.seq - 1u) * 2u * MN;
+        uint core = 0u;
+        for (int y = 0; y < 32; ++y)
+            core += uint(bitCount(mword(bB, o.y + y, int(g.x))));
+        if (core >= 8u)
+        {
+            const uint pop = window_pop(bB, o);
+            const uint mis0 = misfit(bB, bA, o, vec2(0.0));
+            uint best = mis0, near_m = 0xffffffffu;
+            vec2 near_d = vec2(0.0);
+            bool tried = false;
+            for (int k = 1; k <= 6; ++k) /* 6: the previous block's motion (zero if none) */
+                consider(bB, bA, o, k == 6 ? had_d : world_d(o, k), best, best_d, near_m, near_d, tried);
+            /* the compass and the minimap are screen-fixed whatever their contents do (the compass's letters slide
+             * in a turn and could fit the world's motion by chance): held, never MOVING */
+            const bool fixed_hud = (o.x + 32 > 1320 && o.x < 2520 && o.y < 170) || (o.x < 720 && o.y + 32 > 1720);
+            /* behind an obstacle (2026-12-02, owner: a marker behind a wall juddered in fast turns): the world under the
+             * tile is the obstacle's, near the camera and moving far faster than the place the marker belongs to - no
+             * candidate fits. Only then (no candidate fits strictly, the world moves): (1) the two farthest of 24 points
+             * on 3 rings around the tile (96, 256, 640 px: past the wall's edge, the background the marker is over);
+             * (2) a local search around the best fit of all (steps 4, 2, 1 px within a quarter of its length + 4: the
+             * marker's own parallax, a game that smooths its place). Offline on uimo captures 1-2 with a simulated wall
+             * 0.2-1.3 K px wide moving 6-40 px off: every prompt tile held before, 108 of 110 moved after, 1-2 px from
+             * the true motion; the 306 still HUD tiles stayed still. The same for a marker on a moving object (a car, a
+             * person, a name tag above a head): it floats over the background, which moves otherwise - the two nearest
+             * points of the inner 2 rings are candidates too (simulated object below the prompt, the background 30 px
+             * off: 1 of 55 tiles moved before, 44 after, within 1 px; the rest border moving tiles: the vote).
+             * A small marker on a solid wall (owner's screenshot: a ~50 px '?' with only near surfaces - wall, ceiling,
+             * floor - within 640 px; magenta in fast turns): a 4th ring at 1280 px, and the element's own motion from its
+             * shape when it is wholly inside 256 x 288 px (element_motion; a wide prompt is not and is left to the rest).
+             * Offline (synthetic 50-80 px marker moving 60-140 px, the wall's vectors 18-40 px off, a capture's HUD):
+             * held before in every case, all its tiles moved after, exact; the HUD still. A motion found here (not the
+             * vectors') must fit within 1/10 of B's pixels, not 1/8: a prompt's text matched itself 20 px off at 0.114
+             * (simulated wall over the whole screen), true fits were <= 0.088 on both captures. */
+            const bool found_before = best_d != vec2(0.0) && best <= max(16u, pop / 8u) && best * 2u < mis0;
+            bool searched = false;
+            if (!found_before && tried && !fixed_hud)
+            {
+                const uint best0 = best;
+                float z1 = 3.4e38, z2 = 3.4e38, n1 = -3.4e38, n2 = -3.4e38;
+                vec2 q1 = vec2(-1.0), q2 = vec2(-1.0), p1 = vec2(-1.0), p2 = vec2(-1.0);
+                for (int k = 0; k < 36; ++k)
+                {
+                    if (k % 9 == 4)
+                        continue;
+                    const float r = k < 9 ? 96.0 : (k < 18 ? 256.0 : (k < 27 ? 640.0 : 1280.0));
+                    const vec2 q = vec2(o) + 16.0 + vec2(float(k % 3 - 1), float((k % 9) / 3 - 1)) * r;
+                    if (q.x < 0.0 || q.y < 0.0 || q.x >= float(OW) || q.y >= float(OH))
+                        continue;
+                    const float z = nearness_at(q);
+                    if (k < 18 && z > n1)
+                    {
+                        n2 = n1;
+                        p2 = p1;
+                        n1 = z;
+                        p1 = q;
+                    }
+                    else if (k < 18 && z > n2)
+                    {
+                        n2 = z;
+                        p2 = q;
+                    }
+                    if (z < z1)
+                    {
+                        z2 = z1;
+                        q2 = q1;
+                        z1 = z;
+                        q1 = q;
+                    }
+                    else if (z < z2)
+                    {
+                        z2 = z;
+                        q2 = q;
+                    }
+                }
+                if (q1.x >= 0.0)
+                    consider(bB, bA, o, world_at(q1), best, best_d, near_m, near_d, tried);
+                if (q2.x >= 0.0)
+                    consider(bB, bA, o, world_at(q2), best, best_d, near_m, near_d, tried);
+                if (p1.x >= 0.0)
+                    consider(bB, bA, o, world_at(p1), best, best_d, near_m, near_d, tried);
+                if (p2.x >= 0.0)
+                    consider(bB, bA, o, world_at(p2), best, best_d, near_m, near_d, tried);
+                vec2 em;
+                if (!(best_d != vec2(0.0) && best <= max(16u, pop / 8u) && best * 2u < mis0) &&
+                    element_motion(bB, bA, o, ivec2(round(near_d)), em))
+                    consider(bB, bA, o, em, best, best_d, near_m, near_d, tried);
+                if (!(best_d != vec2(0.0) && best <= max(16u, pop / 8u) && best * 2u < mis0) && length(near_d) >= 4.0)
+                {
+                    const float R = 0.25 * length(near_d) + 4.0;
+                    vec2 base = near_d;
+                    uint bm = misfit_core(bB, bA, o, base);
+                    for (int s = 4; s >= 1; s >>= 1)
+                    {
+                        if (s == 1)
+                            bm = misfit(bB, bA, o, base); /* the last step on the full window: the closer fit */
+                        for (int it = 0; it < 2; ++it)
+                        {
+                            vec2 nb = base;
+                            uint nm = bm;
+                            for (int k = 0; k < 9; ++k)
+                            {
+                                const vec2 d = base + vec2(float(k % 3 - 1), float(k / 3 - 1)) * float(s);
+                                if (k == 4 || length(d - near_d) > R)
+                                    continue;
+                                const uint m = s == 1 ? misfit(bB, bA, o, d) : misfit_core(bB, bA, o, d);
+                                if (m < nm)
+                                {
+                                    nm = m;
+                                    nb = d;
+                                }
+                            }
+                            if (nm == bm)
+                                break;
+                            base = nb;
+                            bm = nm;
+                        }
+                    }
+                    const uint m = misfit(bB, bA, o, base);
+                    if (m < best && length(base) >= 1.0)
+                    {
+                        best = m;
+                        best_d = base;
+                    }
+                }
+                searched = best < best0;
+            }
+            if (best_d == vec2(0.0) || fixed_hud)
+                state = TS_STILL;
+            else if (best <= (searched ? pop / 10u : max(16u, pop / 8u)) && best * 2u < mis0)
+                state = TS_MOVING;
+            else if (had && best <= max(16u, pop / 4u)) /* moving last block: the looser fit (best < mis0 here) */
+            {
+                state = TS_MOVING;
+                atomicAdd(tags.tag[UIMO_TAG + 7u], 1u); /* rescued */
+            }
+            else
+            {
+                state = TS_UNSURE;
+                best_d = vec2(0.0);
+            }
+            atomicAdd(tags.tag[UIMO_TAG + 3u], 1u);
+            if (state == TS_MOVING)
+                atomicAdd(tags.tag[UIMO_TAG + 2u], 1u);
+            if (state == TS_MOVING && searched) /* found by the far points or the local search */
+                atomicAdd(tags.tag[UIMO_TAG + 8u], 1u);
+            else if (state == TS_UNSURE) /* the world moved it, but no shift fit well: held */
+                atomicAdd(tags.tag[UIMO_TAG + 4u], 1u);
+            else if (!tried && !fixed_hud) /* the world under it moved < 1 px: held */
+                atomicAdd(tags.tag[UIMO_TAG + 5u], 1u);
+        }
+    }
+    masks.w[TM_OFF + 2u * T] = packHalf2x16(best_d);
+    masks.w[TM_OFF + 2u * T + 1u] = state;
+    if (T == 0u)
+        tags.tag[UIMO_TAG] = pc.seq;
 }
 #endif

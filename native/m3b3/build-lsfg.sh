@@ -54,11 +54,19 @@ echo "=== pie link ==="
 mkdir -p "$O/driver"
 cp "$VK/lib/libps5vk.ps5.a" "$O/driver/libps5vk.ps5.a"
 "$OBJCOPY" --redefine-sym vkGetInstanceProcAddr=ps5vk_driver_vkGetInstanceProcAddr "$O/driver/libps5vk.ps5.a"
+# the prebuilt driver's logs (/data/ps5-*.txt) go to /data/ps5-fg/logs with everything else: its open and
+# fopen become the module's wrappers (lsfg_test.cpp: ps5fg_log_open / ps5fg_log_fopen), which pass other paths through
+cp "$VK/lib/libpsbc_driver.ps5.a" "$O/driver/libpsbc_driver.ps5.a"
+for a in "$O/driver/libps5vk.ps5.a" "$O/driver/libpsbc_driver.ps5.a"; do
+  "$OBJCOPY" --redefine-sym open=ps5fg_log_open --redefine-sym fopen=ps5fg_log_fopen "$a"
+done
 
 # STUB_DIR: the import stubs (default the SDK's); EXTRA_LIBS: more inputs for the pie link (e.g. libps5platform.a
 # when the tooling's app_crt calls ps5_fp_ieee). Both for building against an SDK without the AGC stubs.
 STUB_DIR=${STUB_DIR:-$SDK/target/lib}
-STUBS=$(find "$STUB_DIR" -maxdepth 1 -name '*.so' ! -name 'libScePosixForWebKit.so' ! -name 'libSceGLSlimVSH.so' | sort)
+# byte order (LC_ALL=C): libkernel.so must come before libkernel_stub_weak.so / libkernel_web.so, or the module's kernel
+# imports bind to libkernel_web and the in-game loader cannot resolve them (macOS's default collation put them first)
+STUBS=$(find "$STUB_DIR" -maxdepth 1 -name '*.so' ! -name 'libScePosixForWebKit.so' ! -name 'libSceGLSlimVSH.so' | LC_ALL=C sort)
 # shellcheck disable=SC2086
 # LLD_EXTRA: newer lld (>= 19) keeps undefined weak symbols as dynamic imports; the module needs lld 18's behaviour
 # (they resolve to 0): pass LLD_EXTRA='-z nodynamic-undefined-weak' there.
@@ -73,7 +81,7 @@ STUBS=$(find "$STUB_DIR" -maxdepth 1 -name '*.so' ! -name 'libScePosixForWebKit.
   "$VK/lib/mesa-util/u_thread.o" "$VK/lib/mesa-util/anon_file.o" "$VK/lib/mesa-util/os_file.o" \
   --whole-archive \
   "$O/driver/libps5vk.ps5.a" "$VK/lib/libvk_runtime.ps5.a" \
-  "$VK/lib/libpsbc_driver.ps5.a" "$VK/lib/libpsbc_support.ps5.a" \
+  "$O/driver/libpsbc_driver.ps5.a" "$VK/lib/libpsbc_support.ps5.a" \
   --no-whole-archive \
   --as-needed $STUBS -L "$SDK/target/lib" \
   "$SDK/target/lib/libc++.a" "$SDK/target/lib/libc++abi.a" \

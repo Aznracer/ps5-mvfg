@@ -2,10 +2,10 @@
  * (xml_patches.h), applied by this payload at launch together with the built-in ones, so the PS Patch System is not
  * needed for them either.
  *   Where:   /data/user/patches/xml_prospero/PPSA38500.xml (the PS Patch System's own file, so patches people already
- *            have show up) and every *.xml in /data/ps5-fg-patches/.
- *   Menu:    this payload lists every entry it found in /data/ps5-fg-xml-list.txt; the in-game menu's
+ *            have show up) and every *.xml in /data/ps5-fg/patches/.
+ *   Menu:    this payload lists every entry it found in /data/ps5-fg/logs/ps5-fg-xml-list.txt; the in-game menu's
  *            "Overlay & patches" > "Your XML patches" page shows that list and switches an entry on with
- *            /data/ps5-fg-xml-<id> (applied at the next launch). The id is a hash of the entry's name and lines, so
+ *            /data/ps5-fg/switches/xml-<id> (applied at the next launch). The id is a hash of the entry's name and lines, so
  *            an edited entry is a new one and starts switched off.
  *   Safety:  an XML line carries no original bytes, so nothing here can tell a wrong address from a right one. So:
  *            - only entries for this build (AppVer 01.002.001, AppElf eboot.bin), and only when the game's code is
@@ -25,13 +25,13 @@
 #define UP_PSP_XML "/data/user/patches/xml_prospero/" TITLE_ID ".xml"
 #endif
 #ifndef UP_DIR
-#define UP_DIR "/data/ps5-fg-patches"
+#define UP_DIR "/data/ps5-fg/patches"
 #endif
 #ifndef UP_LIST
-#define UP_LIST "/data/ps5-fg-xml-list.txt"
+#define UP_LIST "/data/ps5-fg/logs/ps5-fg-xml-list.txt"
 #endif
 #ifndef UP_FLAG_PREFIX
-#define UP_FLAG_PREFIX "/data/ps5-fg-xml-" /* + the entry's id: switched on (the menu writes it) */
+#define UP_FLAG_PREFIX "/data/ps5-fg/switches/xml-" /* + the entry's id: switched on (the menu writes it) */
 #endif
 #define UP_MAX_FILES 16
 #define UP_MAX_BYTES (1u << 20) /* one file */
@@ -61,6 +61,7 @@ static const struct {
     {0xa3eaa28u, 8u, "frame generation's display-buffer hook (m2inj)"},
     {0x8f69210u, 0x10u, "frame generation's flip hook (m3b3c)"},
     {0xa3eb6c0u, 8u, "frame generation's flip hook (m3b3c)"},
+    {0xa3eb480u, 8u, "the command-buffer probe's submit hook (dcbprobe.inc)"},
     {0xa3ea780u, 8u, "the menu's controller hook (menu.inc)"},
     {0x8f67550u, 0x10u, "the PSSR check (frame generation sets it)"},
     {0xa3ea860u, 8u, "the PSSR check (frame generation sets it)"},
@@ -113,12 +114,15 @@ static int up_game_is_ours(pid_t pid, uintptr_t base, char *why, size_t cap) {
  * (every variant seen: the PS Patch System's 440-byte one and VI-Patch's 506-byte one at 0x0936a400, #131's moved
  * copy) hooks the game at 0x0191bf25; once frame generation stopped refusing it (TEST 2's code area), the game crashed
  * while loading on two consoles - the owner's Pro 13.00 and a base slim 13.60 - with the fault at the Weather fix's own
- * first instruction (klog rip 0x936a400). /data/ps5-fg-allow-weather-fix lets it run anyway (for testing it). */
+ * first instruction (klog rip 0x936a400). /data/ps5-fg/switches/allow-weather-fix lets it run anyway (for testing it).
+ * V0.10 TEST 2: VI-Patch's Weather fix 3.3 is built in (game patches "Story Mode Weather Fix", patches.inc - written
+ * like the Field of view's code, in 64-byte pieces before the code area is placed around it), so the reason names
+ * that row. */
 #ifndef UP_ALLOW_WEATHER
-#define UP_ALLOW_WEATHER "/data/ps5-fg-allow-weather-fix"
+#define UP_ALLOW_WEATHER "/data/ps5-fg/switches/allow-weather-fix"
 #endif
 #define UP_WEATHER_HOOK 0x0191bf25u /* XML address of its hook site (a 7-byte cmp turned into a jmp) */
-#define UP_CRASH_WHY "crashes the game with frame generation" /* the menu: "Cannot be used: ..." fits one line */
+#define UP_CRASH_WHY "built in as Story Mode Weather Fix" /* the menu: "Cannot be used: ..." fits one line */
 static int up_known_crash(const char *b, const struct xp_entry *e) {
     struct stat st;
     if (stat(UP_ALLOW_WEATHER, &st) == 0)
@@ -129,6 +133,39 @@ static int up_known_crash(const char *b, const struct xp_entry *e) {
     while (xp_entry_line(e, b, &pos, &l, lwhy, sizeof(lwhy)) == XP_LINE_OK)
         if (up_overlaps(l.addr, l.len, UP_WEATHER_HOOK, 7u))
             return 1;
+    return 0;
+}
+
+/* V0.9 TEST 7 (owner, 2026-12-04: "have the elf dictate res and stuff"): entries that set the frame rate, the output
+ * size or the render share are unavailable - the mod sets these itself (Mode / Frame rate, the Upscaling page, its own
+ * PSSR and TAA patches). An "AP8 - Native 60 - PSSR 35%" preset kept the game's PSSR and its own 60 fps limit running,
+ * so the Upscaling page found no live upscaler and the 40 LOCK stood aside. The sites are the ones every frame-rate,
+ * "1080p" and "PSSR scale" entry seen writes (XML addresses); an entry with a line on any of them goes whole.
+ * /data/ps5-fg/switches/allow-res-patches lets them run anyway (for testing). */
+#ifndef UP_ALLOW_RES
+#define UP_ALLOW_RES "/data/ps5-fg/switches/allow-res-patches"
+#endif
+#define UP_RES_WHY "the mod sets resolution and frame rate" /* "Cannot be used: ..." fits one line */
+static const uint32_t UP_RES_SITES[] = {
+    0x04373db4u, 0x04373dc9u, 0x04373dd7u,                         /* output size target */
+    0x04373e51u, 0x04373e57u, 0x04373ecdu, 0x04373ef3u,             /* frame-rate limit */
+    0x044d2bc8u, 0x044d2be1u, 0x045ec831u,                          /* frame-rate limit */
+    0x0afab49cu, 0x0afab4a0u,                                       /* the game's frame step (GP_STEP_SITE) */
+    0x048a3300u, 0x0891c8a8u, 0x08922321u,                          /* flip interval */
+    0x066eadc0u,                                                    /* the TAA upscaler's render size ("1080p") */
+    0x066e6bc5u,                                                    /* PSSR's render share ("PSSR scale 35 %") */
+};
+static int up_res_entry(const char *b, const struct xp_entry *e) {
+    struct stat st;
+    if (stat(UP_ALLOW_RES, &st) == 0)
+        return 0;
+    static struct xp_line l;
+    size_t pos = e->body;
+    char lwhy[XP_WHY_MAX];
+    while (xp_entry_line(e, b, &pos, &l, lwhy, sizeof(lwhy)) == XP_LINE_OK)
+        for (size_t i = 0; i < sizeof(UP_RES_SITES) / sizeof(UP_RES_SITES[0]); i++)
+            if (up_overlaps(l.addr, l.len, UP_RES_SITES[i], 1u))
+                return 1;
     return 0;
 }
 
@@ -195,6 +232,8 @@ static void up_load_file(const char *path, const char *shown) {
             snprintf(why, sizeof(why), "it patches %s, not eboot.bin", e->appelf);
         else if (up_known_crash(b, e))
             snprintf(why, sizeof(why), "%s", UP_CRASH_WHY);
+        else if (up_res_entry(b, e))
+            snprintf(why, sizeof(why), "%s", UP_RES_WHY);
         else {
             char flag[512];
             struct stat st;
@@ -292,9 +331,10 @@ static int up_wants_site(uint32_t addr, uint32_t len) {
     return 0;
 }
 
-/* the lines of the entries written at this launch (applied, or already in place), as VA ranges: frame generation's
- * code keeps clear of them, zeros in their data included (cave.inc, v0.6). Returns how many were filled. */
-static int up_written_ranges(uint32_t *va, uint32_t *len, int cap) {
+/* the lines in [lo, hi) (VA) of the entries written at this launch (applied, or already in place): frame generation's
+ * code keeps clear of them, zeros in their data included (cave.inc, v0.6). Lines elsewhere in the eboot are left out,
+ * so a long entry cannot fill cave.inc's table. Returns how many were filled. */
+static int up_written_ranges(uint32_t *va, uint32_t *len, int cap, uint32_t lo, uint32_t hi) {
     static struct xp_line l;
     int m = 0;
     for (int k = 0; k < up_n && m < cap; k++) {
@@ -304,7 +344,37 @@ static int up_written_ranges(uint32_t *va, uint32_t *len, int cap) {
         size_t pos = u->e.body;
         char lwhy[XP_WHY_MAX];
         while (m < cap && xp_entry_line(&u->e, up_files[u->file].buf, &pos, &l, lwhy, sizeof(lwhy)) == XP_LINE_OK)
-            if (l.addr >= GP_BASE) {
+            if (l.addr >= GP_BASE && l.addr - GP_BASE < hi && l.addr - GP_BASE + l.len > lo) {
+                va[m] = l.addr - GP_BASE;
+                len[m] = l.len;
+                m++;
+            }
+    }
+    return m;
+}
+
+/* the lines in [lo, hi) (VA) of every entry for this build in the PS Patch System's own file, switched on in this
+ * payload or not. The PS Patch System writes the entries switched on in ITS settings itself, after m2inj's launch hook
+ * has placed our code (base PS5 at 11.40: its "PSSR off" was not written yet at the game check), so they are not in
+ * the padding yet when cave.inc looks and up_written_ranges does not know them. The VI-Patch file has had the Weather
+ * fix at 0x8f6a400..0x8f6a5b8 (on the launch hook's usual place); its newer one puts the Weather fix, First person, No
+ * clothing and a character swap in 0x8f692e0..0x8f69fe7, up against it. Written over our code, the game crashes.
+ * cave.inc keeps clear of these when there is room. Returns how many were filled. */
+__attribute__((unused)) /* the host tests include this file without cave.inc */
+static int up_psp_padding_ranges(uint32_t *va, uint32_t *len, int cap, uint32_t lo, uint32_t hi) {
+    static struct xp_line l;
+    int m = 0;
+    for (int k = 0; k < up_n && m < cap; k++) {
+        const struct up_ent *u = &up_ents[k];
+        if (strcmp(up_files[u->file].name, "xml_prospero/" TITLE_ID ".xml") != 0 || u->e.bad ||
+            (u->e.appver[0] && strcmp(u->e.appver, UP_APPVER) != 0) ||
+            (u->e.appelf[0] && strcasecmp(u->e.appelf, "eboot.bin") != 0))
+            continue; /* not written to this build's eboot by the PS Patch System either */
+        size_t pos = u->e.body;
+        char lwhy[XP_WHY_MAX];
+        int r;
+        while (m < cap && (r = xp_entry_line(&u->e, up_files[u->file].buf, &pos, &l, lwhy, sizeof(lwhy))) != XP_LINE_NONE)
+            if (r == XP_LINE_OK && l.addr >= GP_BASE && l.addr - GP_BASE < hi && l.addr - GP_BASE + l.len > lo) {
                 va[m] = l.addr - GP_BASE;
                 len[m] = l.len;
                 m++;

@@ -8,11 +8,11 @@
  *     forwards the call unchanged. Builds a compute pipeline (mvview.comp), three 8x8 dummy images as the views the
  *     game's descriptors are installed on (driver: ps5vk_ps5_set_raw_view, patch_driver_ps5rawview.py) and a
  *     CPU-mapped 1280x720 float4 buffer.
- *  2. /data/ps5-mv-capture appears (polled with the live switches): MV_CAPTURES captures, MV_SPACING frames apart.
+ *  2. /data/ps5-fg/switches/mv-capture appears (polled with the live switches): MV_CAPTURES captures, MV_SPACING frames apart.
  *     The worker adds one dispatch to that frame's chain (the block runs inside the game's DCB at the next flip):
  *     every 2nd texel of motion, depth and luma, decompressed through the game's descriptors, into the buffer.
- *  3. The present thread, once that chain's marker is reached, saves the buffer as /data/ps5-mv-NN-<seq>.bin and a
- *     line in /data/ps5-mv-index.txt (the descriptor words and the frame's input floats). Writing 14.7 MB stalls
+ *  3. The present thread, once that chain's marker is reached, saves the buffer as /data/ps5-fg/captures/ps5-mv-NN-<seq>.bin and a
+ *     line in /data/ps5-fg/captures/ps5-mv-index.txt (the descriptor words and the frame's input floats). Writing 14.7 MB stalls
  *     presentation ~0.1 s per capture. native/tools/fetch_mvview.py fetches and draws them.
  * The vtable slot stays hooked for the session (a pass-through: it copies 112 bytes a frame). */
 
@@ -38,6 +38,7 @@ typedef uint64_t (*mv_fn6_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, u
 
 /* written by the hook (the game's render thread), read by the worker: a sequence lock (odd while writing) */
 static uint64_t g_mv_orig = 0;
+static bool g_mv_pssr = false; /* the hooked apply is PSSR's (/data/ps5-fg/switches/keep-pssr on a Pro), not the fallback's */
 static volatile uint64_t g_mv_seq = 0;
 static volatile uint64_t g_mv_calls = 0;
 static uint32_t g_mv_words[3][8]; /* motion, depth, colour */
@@ -78,6 +79,21 @@ enum
 static volatile int g_mv_state = MV_IDLE;
 static volatile int g_mv_left = 0;
 static bool g_mv_flag_seen = false;
+/* the UI-layer capture (/data/ps5-fg/switches/ui-capture; UI-free generation, phase 1): the game composites its UI from its own
+ * 3840x2160 RGBA8 layer (premultiplied, blended ONE / ONE_MINUS_SRC_ALPHA onto the display buffer after the scene's
+ * composite - dcbprobe 7/8). Its image descriptor (T#, as the game's compose draw reads it; auto-discovered by
+ * dcbprobe.inc or overridden via /data/ps5-fg/switches/uidesc.txt) is installed on the views; mvview.comp sees the 3840x2160
+ * size and writes the layer's RGBA at every 3rd texel. UI_CAPTURES captures; for each, the real frames of seq and
+ * seq+1 are captured alongside (mvview_before_present). */
+#define UI_CAPTURES 3
+static uint32_t g_mv_ui_words[8] = {0xfbdd0800u, 0xc3800000u, 0x021bc3bfu, 0x91b00facu,
+                                    0x00000000u, 0x00700000u, 0x006b0000u, 0x00fbdf06u};
+static volatile bool g_mv_ui = false; /* the armed capture is the UI layer's */
+/* the UI layer's memory is mapped, all of it (mvfg_poll's walk over the mappings, every poll): a GPU read of
+ * unmapped memory is far worse than no masks or no capture (uimocap.inc reads it too) */
+static volatile bool g_fg_ui_mapped = false;
+static bool g_mv_rec_ui = false, g_mv_ui_flag_seen = false;
+static uint64_t g_mv_spacing = MV_SPACING;
 static uint64_t g_mv_rec_seq = 0, g_mv_next_seq = 0, g_mv_index = 0, g_mv_saved = 0, g_mv_lost = 0;
 static int g_mv_fail_run = 0;
 static uint32_t g_mv_rec_words[3][8];
@@ -96,10 +112,24 @@ static inline uint64_t mv_ld(uint64_t p, uint64_t off)
     return mv_plausible(p) ? *(const volatile uint64_t *)(uintptr_t)(p + off) : 0;
 }
 
+/* an image descriptor's size from its dwords 1 and 2 (GFX10 image resource: WIDTH_LO dword1[31:30], WIDTH_HI
+ * dword2[11:0], HEIGHT dword2[27:14], each stored minus 1) */
+static inline void mv_desc_size(uint32_t d1, uint32_t d2, uint32_t *w, uint32_t *h)
+{
+    *w = ((d1 >> 30) | ((d2 & 0xfffu) << 2)) + 1u;
+    *h = ((d2 >> 14) & 0x3fffu) + 1u;
+}
+
+#include "upscale_live.inc" /* the output and render, live: slot 10 hook, the game's own reset, the size-change cut */
+#include "lod_bias.inc"     /* the game's own texture LOD bias below the output (/data/ps5-fg/switches/lodbias-auto) */
+
+static void es_fallback_insert(void); /* mvfg.inc: the early snapshot with the game's own upscaler */
+
 /* in place of the fallback upscaler's apply(result, upscaler, inputs): it takes no float arguments (its first
  * use of xmm0 is a load), so forwarding the six integer registers is the whole call */
 static uint64_t mv_apply_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)
 {
+    lb_apply_before(b); /* lod_bias.inc: +0xa8 before the game reads it (no switch: nothing written) */
     if (mv_plausible(c))
     {
         const volatile uint64_t *q = (const volatile uint64_t *)(uintptr_t)c;
@@ -122,6 +152,7 @@ static uint64_t mv_apply_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, ui
         __atomic_store_n(&g_mv_seq, s + 2, __ATOMIC_RELEASE);
         g_mv_calls++;
         const bool flag = ((g_mv_in[7] >> 40) & 0xffu) != 0; /* +0x3d */
+        const bool resized = ul_apply_before(b); /* upscale_live.inc: a reset re-made the images at another size */
         bool fov_jump = false;
         if (b == MV_OBJ_FALLBACK && mv_plausible(b))
         {
@@ -137,7 +168,7 @@ static uint64_t mv_apply_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, ui
         }
         g_mv_cuts_flag += flag;
         g_mv_cuts_fov += (fov_jump && !flag);
-        g_mv_cuts += (flag || fov_jump);
+        g_mv_cuts += (flag || fov_jump || resized);
         /* publish (a sequence lock: odd while writing) */
         volatile struct mv_pub *pub = (volatile struct mv_pub *)(uintptr_t)MV_PUB_ADDR;
         const uint64_t ps = pub->seq;
@@ -152,7 +183,15 @@ static uint64_t mv_apply_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, ui
         __atomic_thread_fence(__ATOMIC_RELEASE);
         pub->seq = (ps | 1u) + 1u;
     }
-    return ((mv_fn6_t)g_mv_orig)(a, b, c, d, e, f);
+    /* dcbprobe (armed only): where the render thread's command buffer stands before / after the upscaler records */
+    dcbp_apply_before();
+    const uint64_t r = ((mv_fn6_t)g_mv_orig)(a, b, c, d, e, f);
+    if (b == MV_OBJ_FALLBACK)
+        es_fallback_insert();
+    dcbp_apply_after();
+    ul_apply_after(a, b);
+    ul_haze_after_reset(); /* upscale_live.inc: the heat-haze input zeroed once after every reset */
+    return r;
 }
 
 /* the latest descriptors, consistent (false: none yet, or one of them missing) */
@@ -182,14 +221,14 @@ static bool mv_install_hook(void)
     const bool is_fb = (vptr == MV_VT_FALLBACK);
     if (!is_pssr && !is_fb)
     {
-        flog("/data/ps5-worker.txt", "mvview: active upscaler %#llx has unknown vptr %#llx: refusing to hook\n",
+        flog("/data/ps5-fg/logs/ps5-worker.txt", "mvview: active upscaler %#llx has unknown vptr %#llx: refusing to hook\n",
              (unsigned long long)active, (unsigned long long)vptr);
         return false;
     }
     const uint64_t slot = is_pssr ? MV_APPLY_SLOT_PSSR : MV_APPLY_SLOT;
     const uint64_t expected = is_pssr ? MV_APPLY_ORIG_PSSR : MV_APPLY_ORIG;
     const uint64_t cur = *(volatile uint64_t *)(uintptr_t)slot;
-    flog("/data/ps5-worker.txt",
+    flog("/data/ps5-fg/logs/ps5-worker.txt",
          "mvview: active upscaler %#llx (%s, vptr %#llx), apply slot %#llx -> %#llx (expected %#llx)\n",
          (unsigned long long)active, is_pssr ? "PSSR" : "the fallback",
          (unsigned long long)vptr, (unsigned long long)slot, (unsigned long long)cur,
@@ -200,23 +239,25 @@ static bool mv_install_hook(void)
     const uint64_t page = slot & ~0x3fffull;
     if (mprotect((void *)(uintptr_t)page, 0x4000, 0x3 /* PROT_READ|PROT_WRITE */) != 0)
     {
-        flog("/data/ps5-worker.txt", "mvview: mprotect refused the vtable page\n");
+        flog("/data/ps5-fg/logs/ps5-worker.txt", "mvview: mprotect refused the vtable page\n");
         return false;
     }
     *(volatile uint64_t *)(uintptr_t)slot = (uint64_t)(uintptr_t)&mv_apply_hook;
+    g_mv_pssr = is_pssr;
     const int back = mprotect((void *)(uintptr_t)page, 0x4000, 0x1 /* PROT_READ: RELRO back */);
-    flog("/data/ps5-worker.txt", "mvview: %s apply hooked (slot now %#llx; RELRO back rc %d)\n",
+    flog("/data/ps5-fg/logs/ps5-worker.txt", "mvview: %s apply hooked (slot now %#llx; RELRO back rc %d)\n",
          is_pssr ? "PSSR" : "fallback", (unsigned long long)*(volatile uint64_t *)(uintptr_t)slot, back);
     return true;
 }
 
-#include "mvcalib.inc" /* phase 1: the full-resolution calibration capture (/data/ps5-mv-calib) */
+#include "mvcalib.inc" /* phase 1: the full-resolution calibration capture (/data/ps5-fg/switches/mv-calib) */
 
 /* one capture to /data: the buffer as is (1280x720 float4) and its line in the index */
 static void mv_save(uint64_t seq, uint64_t index)
 {
     char path[96];
-    snprintf(path, sizeof(path), "/data/ps5-mv-%02llu-%llu.bin", (unsigned long long)index, (unsigned long long)seq);
+    snprintf(path, sizeof(path), "/data/ps5-fg/captures/ps5-%s-%02llu-%llu.bin", g_mv_rec_ui ? "ui" : "mv",
+             (unsigned long long)index, (unsigned long long)seq);
     const uint64_t t0 = tsc();
     int64_t written = -1;
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0777);
@@ -243,7 +284,7 @@ static void mv_save(uint64_t seq, uint64_t index)
                  g_mv_rec_words[t][1], g_mv_rec_words[t][2], g_mv_rec_words[t][3], g_mv_rec_words[t][4],
                  g_mv_rec_words[t][5], g_mv_rec_words[t][6], g_mv_rec_words[t][7]);
     const float *fl = (const float *)&g_mv_rec_in[7]; /* +0x38.. */
-    flog("/data/ps5-mv-index.txt",
+    flog("/data/ps5-fg/captures/ps5-mv-index.txt",
          "%02llu seq %llu bytes %lld write_ms %llu nonzero %u/4096 | motion %s | depth %s | colour %s | in+0x38 floats "
          "%g %g %g %g %g %g %g %g %g %g\n",
          (unsigned long long)index, (unsigned long long)seq, (long long)written,
@@ -255,9 +296,13 @@ static void mv_save(uint64_t seq, uint64_t index)
  * 45: three ~100 ms saves on the present thread, during which the worker waited on the ring and blocks were missed) */
 alignas(0x4000) static uint8_t g_mv_writer_stack[128u * 1024u];
 /* final-1160 build 12: the periodic counters file is written here, not by the frame worker. On an 11.60 console the
- * trace (/data/ps5-fg-events.txt) showed nearly every burst of dropped frames starting on the frame after that write
+ * trace (/data/ps5-fg/logs/ps5-fg-events.txt) showed nearly every burst of dropped frames starting on the frame after that write
  * (frame 120 k + 1): the file I/O held the worker past the next flip, its block was missed, and the misses cascaded. */
 static volatile bool g_counters_req = false;
+/* the frame capture's four staged images, written here and not on the present thread (2026-12-02: the 134 MB write
+ * held presentation for one to four seconds per capture - a visible hitch in every set of a test run) */
+static volatile bool g_cap_write_req = false;
+static void cap_write_set(void); /* loop_label_inline.inc */
 static void refresh_track(void); /* loop_label_inline.inc: keeps the limiter in step with the display */
 static void *mv_writer(void *arg)
 {
@@ -274,6 +319,17 @@ static void *mv_writer(void *arg)
             cal_save();
             continue;
         }
+        if (g_cap_write_req)
+        {
+            cap_write_set();
+            g_cap_write_req = false;
+            continue;
+        }
+        if (__atomic_load_n(&g_uimo_state, __ATOMIC_ACQUIRE) == UIMO_SAVING)
+        {
+            uimo_save();
+            continue;
+        }
         if (__atomic_load_n(&g_mv_state, __ATOMIC_ACQUIRE) != MV_SAVING)
         {
             refresh_track();
@@ -285,7 +341,7 @@ static void *mv_writer(void *arg)
         g_mv_saved++;
         __atomic_store_n(&g_mv_state, MV_IDLE, __ATOMIC_RELEASE);
         if (__atomic_load_n(&g_mv_left, __ATOMIC_ACQUIRE) == 0)
-            flog("/data/ps5-worker.txt", "mvview: capture done (%llu saved, %llu lost)\n",
+            flog("/data/ps5-fg/logs/ps5-worker.txt", "mvview: capture done (%llu saved, %llu lost)\n",
                  (unsigned long long)g_mv_saved, (unsigned long long)g_mv_lost);
     }
     return nullptr;
@@ -304,7 +360,7 @@ static void mv_start_writer(void)
         pthread_attr_destroy(&attr);
     }
     g_mv_writer_ok = rc_create == 0;
-    flog("/data/ps5-worker.txt", "mvview: writer thread setstack %d create %d\n", rc_set, rc_create);
+    flog("/data/ps5-fg/logs/ps5-worker.txt", "mvview: writer thread setstack %d create %d\n", rc_set, rc_create);
 }
 
 static VkImageView mv_dummy_view(VkDevice device, VmaAllocator allocator, VkFormat format)
@@ -334,13 +390,34 @@ static VkImageView mv_dummy_view(VkDevice device, VmaAllocator allocator, VkForm
         vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         r = vkCreateImageView(device, &vci, nullptr, &view);
     }
-    flog("/data/ps5-worker.txt", "mvview: dummy view format %d -> %d\n", (int)format, (int)r);
+    flog("/data/ps5-fg/logs/ps5-worker.txt", "mvview: dummy view format %d -> %d\n", (int)format, (int)r);
     return r == VK_SUCCESS ? view : VK_NULL_HANDLE;
 }
 
 static void mvview_init(VkDevice device, VmaAllocator allocator)
 {
-    const char *const L = "/data/ps5-worker.txt";
+    const char *const L = "/data/ps5-fg/logs/ps5-worker.txt";
+    /* 2026-12-02: the UI layer's descriptor at start too, not only when a UI capture is armed (bring-up thread, not the
+     * worker). Taken only if it is a 3840x2160 RGBA8 view like the built-in one; manual file overrides auto-discovery. */
+    {
+        FILE *const f = fopen("/data/ps5-fg/switches/uidesc.txt", "r");
+        if (f)
+        {
+            uint32_t w[8];
+            const bool ok = fscanf(f, "%x %x %x %x %x %x %x %x", &w[0], &w[1], &w[2], &w[3], &w[4], &w[5], &w[6], &w[7]) == 8 &&
+                            w[2] == g_mv_ui_words[2] && w[3] == g_mv_ui_words[3];
+            fclose(f);
+            if (ok)
+            {
+                memcpy(g_mv_ui_words, w, sizeof(w));
+                g_uiauto_manual = true;
+                __atomic_store_n(&g_uiauto_state, 2, __ATOMIC_RELEASE); /* manual file overrides auto-discovery */
+            }
+            flog(L, "mvview: /data/ps5-fg/switches/uidesc.txt %s (UI layer %#llx)\n",
+                 ok ? "taken" : "IGNORED (not 8 words of a 3840x2160 view)",
+                 (unsigned long long)(((uint64_t)(g_mv_ui_words[1] & 0xffu) << 32 | g_mv_ui_words[0]) << 8));
+        }
+    }
     VkShaderModuleCreateInfo smi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     smi.codeSize = g_mvview_spv_words * 4;
     smi.pCode = g_mvview_spv;
@@ -453,10 +530,11 @@ static void mvview_init(VkDevice device, VmaAllocator allocator)
     }
     if (!mv_install_hook())
         return;
+    ul_install(); /* upscale_live.inc: the Upscaler's slot-10 hook (the fallback upscaler only) */
     cal_init(device, allocator);
     mv_start_writer();
     g_mv_ready = true;
-    flog(L, "mvview: ready (mkdir /data/ps5-mv-capture for %d captures, %d frames apart; writer thread %s)\n",
+    flog(L, "mvview: ready (mkdir /data/ps5-fg/switches/mv-capture for %d captures, %d frames apart; writer thread %s)\n",
          MV_CAPTURES, MV_SPACING, g_mv_writer_ok ? "on" : "OFF - the present thread saves");
 }
 
@@ -465,10 +543,10 @@ static void mvview_init(VkDevice device, VmaAllocator allocator)
 static bool g_mv_arm_pending = false; /* the worker takes the misses baseline at its next look (it sees the counter) */
 static void mvview_poll(void)
 {
-    const bool want = sw_on("/data/ps5-mv-capture");
+    const bool want = sw_on("/data/ps5-fg/switches/mv-capture");
     if (want && !g_mv_flag_seen && g_mv_ready)
     {
-        int fd = open("/data/ps5-mv-index.txt", O_WRONLY | O_CREAT | O_TRUNC, 0777);
+        int fd = open("/data/ps5-fg/captures/ps5-mv-index.txt", O_WRONLY | O_CREAT | O_TRUNC, 0777);
         if (fd >= 0)
             close(fd);
         if (__atomic_load_n(&g_mv_state, __ATOMIC_ACQUIRE) == MV_IDLE)
@@ -478,12 +556,74 @@ static void mvview_poll(void)
         g_mv_lost = 0;
         g_mv_fail_run = 0;
         g_mv_arm_pending = true;
+        g_mv_ui = false;
+        g_mv_spacing = MV_SPACING;
         __atomic_store_n(&g_mv_left, MV_CAPTURES, __ATOMIC_RELEASE);
-        flog("/data/ps5-worker.txt", "mvview: capture armed (%d, hook calls so far %llu)\n", MV_CAPTURES,
+        flog("/data/ps5-fg/logs/ps5-worker.txt", "mvview: capture armed (%d, hook calls so far %llu)\n", MV_CAPTURES,
              (unsigned long long)g_mv_calls);
     }
     g_mv_flag_seen = want;
+    /* the UI-layer capture: consecutive frames, with the real frames captured alongside */
+    const bool ui_want = sw_on("/data/ps5-fg/switches/ui-capture"); /* the cached switch (no /data I/O on the worker) */
+    if (ui_want && !g_mv_ui_flag_seen && g_mv_ready && __atomic_load_n(&g_mv_left, __ATOMIC_ACQUIRE) == 0 &&
+        __atomic_load_n(&g_mv_state, __ATOMIC_ACQUIRE) == MV_IDLE)
+    {
+        FILE *const f = fopen("/data/ps5-fg/switches/uidesc.txt", "r");
+        if (f)
+        {
+            uint32_t w[8];
+            if (fscanf(f, "%x %x %x %x %x %x %x %x", &w[0], &w[1], &w[2], &w[3], &w[4], &w[5], &w[6], &w[7]) == 8)
+                memcpy(g_mv_ui_words, w, sizeof(w));
+            fclose(f);
+        }
+        const uint64_t base = ((uint64_t)(g_mv_ui_words[1] & 0xffu) << 32 | g_mv_ui_words[0]) << 8;
+        void *start = nullptr, *end = nullptr;
+        uint32_t prot = 0;
+        const int q = sceKernelQueryMemoryProtection
+                          ? sceKernelQueryMemoryProtection((void *)(uintptr_t)base, &start, &end, &prot)
+                          : -1;
+        const uint64_t need_end = base + 3840ull * 2160ull * 4ull;
+        bool mapped = q == 0 && (uint64_t)(uintptr_t)start <= base;
+        uint64_t covered = mapped ? (uint64_t)(uintptr_t)end : 0;
+        for (int sp = 1; mapped && covered < need_end && sp < 16; sp++)
+        {
+            void *s2 = nullptr, *e2 = nullptr;
+            uint32_t p2 = 0;
+            if (sceKernelQueryMemoryProtection((void *)(uintptr_t)covered, &s2, &e2, &p2) != 0 ||
+                (uint64_t)(uintptr_t)s2 != covered || (uint64_t)(uintptr_t)e2 <= covered)
+                mapped = false;
+            else
+                covered = (uint64_t)(uintptr_t)e2;
+        }
+        mapped = mapped && covered >= need_end;
+        flog("/data/ps5-fg/logs/ps5-worker.txt",
+             "uicap: UI layer %#llx: query rc %d, mapping %#llx .. %#llx prot %#x -> %s\n",
+             (unsigned long long)base, q, (unsigned long long)(uintptr_t)start, (unsigned long long)(uintptr_t)end, prot,
+             mapped ? "capturing" : "NOT mapped as expected - no capture");
+        if (mapped)
+        {
+            int fd = open("/data/ps5-fg/captures/ps5-mv-index.txt", O_WRONLY | O_CREAT | O_TRUNC, 0777);
+            if (fd >= 0)
+                close(fd);
+            g_mv_index = 0;
+            g_mv_next_seq = 0;
+            g_mv_saved = g_mv_lost = 0;
+            g_mv_fail_run = 0;
+            g_mv_arm_pending = true;
+            g_mv_ui = true;
+            g_mv_spacing = 1;
+            __atomic_store_n(&g_mv_left, UI_CAPTURES, __ATOMIC_RELEASE);
+            g_capture_index = 0;
+            fd = open("/data/ps5-fg/captures/ps5-cap-index.txt", O_WRONLY | O_CREAT | O_TRUNC, 0777);
+            if (fd >= 0)
+                close(fd);
+        }
+    }
+    g_mv_ui_flag_seen = ui_want;
     cal_poll();
+    ul_poll(); /* upscale_live.inc */
+    lod_bias_poll(); /* lod_bias.inc */
+    uimo_poll();
 }
 
 /* the worker, between Record and vkEndCommandBuffer: one dispatch into this frame's chain */
@@ -493,7 +633,7 @@ static void mvview_record(VkCommandBuffer cmd, uint64_t seq, uint64_t misses_now
     {
         g_mv_arm_pending = false;
         g_mv_arm_misses = misses_now;
-        flog("/data/ps5-worker.txt", "mvview: inline misses at arming %llu (seq %llu)\n", (unsigned long long)misses_now,
+        flog("/data/ps5-fg/logs/ps5-worker.txt", "mvview: inline misses at arming %llu (seq %llu)\n", (unsigned long long)misses_now,
              (unsigned long long)seq);
     }
     /* the calibration capture has the frame to itself while it runs */
@@ -505,10 +645,26 @@ static void mvview_record(VkCommandBuffer cmd, uint64_t seq, uint64_t misses_now
     }
     if (cal != CAL_OFF)
         return;
+    /* so has the UI-motion capture (uimocap.inc) */
+    const int uimo = __atomic_load_n(&g_uimo_state, __ATOMIC_ACQUIRE);
+    if (uimo == UIMO_ARMED)
+    {
+        uimo_record(cmd, seq);
+        return;
+    }
+    if (uimo != UIMO_OFF)
+        return;
     if (!g_mv_ready || __atomic_load_n(&g_mv_left, __ATOMIC_ACQUIRE) <= 0 ||
         __atomic_load_n(&g_mv_state, __ATOMIC_ACQUIRE) != MV_IDLE || seq < g_mv_next_seq)
         return;
-    if (!mv_snapshot(g_mv_rec_words, g_mv_rec_in))
+    g_mv_rec_ui = g_mv_ui;
+    if (g_mv_rec_ui)
+    {
+        /* the UI layer on all three views (the shader reads only the colour one in this mode) */
+        for (int i = 0; i < 3; i++)
+            memcpy(g_mv_rec_words[i], g_mv_ui_words, sizeof(g_mv_ui_words));
+    }
+    else if (!mv_snapshot(g_mv_rec_words, g_mv_rec_in))
         return;
     for (int i = 0; i < 3; i++)
         ps5vk_ps5_set_raw_view(g_mv_views[i], g_mv_rec_words[i]);
@@ -519,6 +675,19 @@ static void mvview_record(VkCommandBuffer cmd, uint64_t seq, uint64_t misses_now
     g_mv_rec_tsc = tsc();
     g_mv_rec_misses = misses_now;
     __atomic_store_n(&g_mv_state, MV_RECORDED, __ATOMIC_RELEASE);
+}
+
+/* the present thread, before frame seq is presented: a UI-layer capture whose chain ran in this frame gets its real
+ * frames - this one and the next (real only, independent of the staged 4-frame capture) */
+#define UI_REAL_FRAMES 2
+static void mvview_before_present(uint64_t seq, bool ran)
+{
+    if (!ran || !g_mv_rec_ui || __atomic_load_n(&g_mv_state, __ATOMIC_ACQUIRE) != MV_RECORDED || seq != g_mv_rec_seq ||
+        __atomic_load_n(&g_ui_real_left, __ATOMIC_ACQUIRE) > 0)
+        return;
+    __atomic_store_n(&g_ui_real_left, UI_REAL_FRAMES, __ATOMIC_RELEASE);
+    flog("/data/ps5-fg/logs/ps5-worker.txt", "uicap: seq %llu ran -> its real frames %llu and %llu captured with it\n",
+         (unsigned long long)seq, (unsigned long long)seq, (unsigned long long)seq + 1);
 }
 
 /* the present thread, after frame seq is on screen: hand the capture to the writer if its chain ran, else drop it -
@@ -540,10 +709,10 @@ static void mvview_after_chain(uint64_t seq, bool ran, bool chained, int slot_st
             nz += v[(i * 2654435761ull) % n] != 0.0f;
         g_mv_save_nonzero = nz;
         g_mv_save_seq = seq;
-        g_mv_next_seq = seq + MV_SPACING;
+        g_mv_next_seq = seq + g_mv_spacing;
         g_mv_fail_run = 0;
         const int left = __atomic_sub_fetch(&g_mv_left, 1, __ATOMIC_ACQ_REL);
-        flog("/data/ps5-worker.txt",
+        flog("/data/ps5-fg/logs/ps5-worker.txt",
              "mvview: seq %llu ran -> saving (nonzero %u/4096, %llu ms after recording, misses +%llu since recording, "
              "+%llu since armed; %d to go)\n",
              (unsigned long long)seq, nz, age_ms, (unsigned long long)(misses_now - g_mv_rec_misses),
@@ -561,7 +730,7 @@ static void mvview_after_chain(uint64_t seq, bool ran, bool chained, int slot_st
     /* its block was missed, or the frame went out without a chain: try again on a later frame - but a capture that
      * keeps failing must not cost every frame's generated frames, so 8 in a row cancel it */
     g_mv_lost++;
-    flog("/data/ps5-worker.txt",
+    flog("/data/ps5-fg/logs/ps5-worker.txt",
          "mvview: seq %llu LOST (recorded for %llu; chained %d, slot %d, ran %d; %llu ms after recording, misses +%llu "
          "since recording)\n",
          (unsigned long long)seq, (unsigned long long)g_mv_rec_seq, (int)chained, slot_state, (int)ran, age_ms,
@@ -569,7 +738,7 @@ static void mvview_after_chain(uint64_t seq, bool ran, bool chained, int slot_st
     if (++g_mv_fail_run >= 8)
     {
         __atomic_store_n(&g_mv_left, 0, __ATOMIC_RELEASE);
-        flog("/data/ps5-worker.txt", "mvview: capture cancelled after 8 lost in a row (%llu saved)\n",
+        flog("/data/ps5-fg/logs/ps5-worker.txt", "mvview: capture cancelled after 8 lost in a row (%llu saved)\n",
              (unsigned long long)g_mv_saved);
     }
     __atomic_store_n(&g_mv_state, MV_IDLE, __ATOMIC_RELEASE);

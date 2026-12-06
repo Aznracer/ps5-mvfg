@@ -59,7 +59,7 @@ if [ "$G6_MULTIGEN" = 1 ] && { [ "$G6_RING3" = 1 ] || [ "$G6_INLINE" = 1 ]; }; t
   python3 "$M3/patch_lsfg_ring3.py"
 fi
 # 2b7. G6_MVVIEW=1 (with G6_INLINE=1): the motion-vector view (mvview.inc, HANDOFF item 45) - hooks the game's upscaler
-#      apply for its texture descriptors and, on /data/ps5-mv-capture, saves its motion/depth/luma read through them.
+#      apply for its texture descriptors and, on /data/ps5-fg/switches/mv-capture, saves its motion/depth/luma read through them.
 #      Needs the driver with ps5vk_ps5_set_raw_view (patch_driver_ps5rawview.py).
 G6_MVVIEW=${G6_MVVIEW:-0}
 # 2b8. G6_MVFG=1: motion-vector frame generation (mvfg.inc, mvfg.comp -> mvfg_spv.h, HANDOFF item 51); it uses
@@ -112,7 +112,7 @@ if [ "$G6_FSR3" = 1 ] && [ "$G6_MVFG" != 1 ]; then
   exit 1
 fi
 echo "#define G6_FSR3 $G6_FSR3" >> /tmp/g6_build_config.h
-# G6_PROF=1 (dev builds only, off by default): /data/ps5-fg-prof-<name> leaves parts of the block out, to measure them
+# G6_PROF=1 (dev builds only, off by default): /data/ps5-fg/switches/prof-<name> leaves parts of the block out, to measure them
 echo "#define G6_PROF ${G6_PROF:-0}" >> /tmp/g6_build_config.h
 cp "$M3/mvfg.inc" /tmp/mvfg.inc           # motion-vector frame generation (included only with G6_MVFG=1)
 if [ "$G6_FSR3" = 1 ]; then
@@ -133,6 +133,7 @@ fi
 cp "$M3/menu.inc" /tmp/menu.inc           # the in-game menu (included by the inline loop)
 cp "$M3/menu_draw.h" /tmp/menu_draw.h     # its look + compositing (no console code; menu_preview.py runs it on a PC)
 cp "$M3/menu_font.h" /tmp/menu_font.h     # its text (gen_menu_font.py from DejaVu Sans)
+cp "$M3/menu_themes.h" /tmp/menu_themes.h # its other styles (Triangle / Square in the menu)
 # mvfg_spv.h must be compiled from the mvfg.comp in the tree (2b0249f changed the shader without regenerating it, so
 # its builds kept running the older resolve): refuse a stale header instead of building with it
 mvfg_want=$(tr -d '\r' < "$M3/mvfg.comp" | (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-16)
@@ -161,9 +162,26 @@ if [ "$G6_MVFG" = 1 ]; then
   cp "$M3/post_spv.h" /tmp/post_spv.h
 fi
 cp "$M3/padhook.inc" /tmp/padhook.inc     # remote camera control for unattended testing (final-1160)
+cp "$M3/antilag.inc" /tmp/antilag.inc     # Anti-Lag 2 / Reflex-style pre-input pacer (/data/ps5-fg/switches/antilag)
 cp "$M3/mvfg_spv.h" /tmp/mvfg_spv.h       # its passes (gen_mvfg_spv_h.sh from mvfg.comp)
+copyin_want=$(tr -d '\r' < "$M3/copyin.comp" | (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-16)
+copyin_have=$(sed -n 's/^#define COPYIN_SRC_HASH "\([0-9a-f]*\)".*/\1/p' "$M3/copyin_spv.h")
+if [ "$copyin_have" != "$copyin_want" ]; then
+  echo "FAIL: copyin_spv.h is stale (built from copyin.comp ${copyin_have:-unknown}, the tree has $copyin_want): run native/m3b3/gen_copyin_spv_h.sh" >&2
+  exit 1
+fi
+cp "$M3/copyin.inc" /tmp/copyin.inc       # the frame copy-in on the GPU (included by the inline loop)
+cp "$M3/copyin_spv.h" /tmp/copyin_spv.h   # its shader (gen_copyin_spv_h.sh from copyin.comp)
+cp "$M3/early.inc" /tmp/early.inc         # the early timing: each block right after its own frame (inline loop)
+cp "$M3/timeline.inc" /tmp/timeline.inc   # one line a minute in ps5-fg-timeline.txt (inline loop)
+cp "$M3/hitch.inc" /tmp/hitch.inc         # the hitch recorder: ps5-fg-hitches.txt while the flip-time sampler runs (inline loop)
 cp "$M3/mvview.inc" /tmp/mvview.inc       # the motion-vector view (included only with G6_MVVIEW=1)
+cp "$M3/upscale_live.inc" /tmp/upscale_live.inc # the live render resolution (included by mvview.inc)
+cp "$M3/lod_bias.inc" /tmp/lod_bias.inc # the texture LOD bias (included by mvview.inc)
+cp "$M3/dcbprobe.inc" /tmp/dcbprobe.inc   # one-shot frame command-buffer dump (/data/ps5-fg/switches/dcbdump; inline loop)
+cp "$M3/thunt.inc" /tmp/thunt.inc         # probe 12: the game's memory searched for descriptor words (dcbprobe.inc)
 cp "$M3/mvcalib.inc" /tmp/mvcalib.inc     # its phase-1 calibration capture (included by mvview.inc)
+cp "$M3/uimocap.inc" /tmp/uimocap.inc     # the UI-motion capture (included by mvcalib.inc)
 cp "$M3/mvview_spv.h" /tmp/mvview_spv.h   # its shader (gen_mvview_spv_h.sh from mvview.comp)
 rm -f /tmp/do_frame_zc.inc
 if [ "$G6_ZEROCOPY" = 1 ]; then

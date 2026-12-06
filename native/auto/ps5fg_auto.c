@@ -10,10 +10,11 @@
  *      payload sees the flag and waits for the launch with no time limit (m2inj), hooks it, and loads the module once
  *      the game is in the world;
  *   3. while the game runs: when the payload reports the module loaded, GUARD is created; when the module's run log
- *      (/data/ps5-lsfg-run.txt, rewritten by both the 120 and the 30 -> 60 module) shows HEALTHY_GEN generated
+ *      (/data/ps5-fg/logs/ps5-lsfg-run.txt, rewritten by both the 120 and the 30 -> 60 module) shows HEALTHY_GEN generated
  *      frames, GUARD is removed again;
  *   4. when the game closes, the next cycle starts.
  * One launcher at a time (AUTO_LOCK); one armed payload at a time (the payload's own lock, ps5fg.c ARMED_LOCK). */
+#include <sys/stat.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -37,15 +38,16 @@
 
 #define TITLE_ID "PPSA38500"
 #define AUTHID_DEBUGGER UINT64_C(0x4800000000010003)
-#define LOG_PATH "/data/ps5-fg-auto.txt"
-#define AUTO_LOCK "/data/ps5-fg-auto.pid"
-#define AUTOARM_FLAG "/data/ps5-fg-autoarm"   /* read and removed by the payload (ps5fg.c) */
-#define LOADER_LOG "/data/ps5-fg-loader.txt"  /* the payload's report */
-#define LOADER_PREV "/data/ps5-fg-loader-prev.txt" /* the last session's report, kept when the launcher arms again */
-#define RUN_LOG "/data/ps5-lsfg-run.txt"      /* the module's counters: "flips=N gen=N ..." on the first line */
-#define GUARD "/data/ps5-fg-guard"            /* frame generation loaded, not yet seen running properly */
-#define AUTO_STOP "/data/ps5-fg-auto-stop"     /* a newer launcher asks this one to exit */
-#define ARMED_LOCK "/data/ps5-fg-armed.pid"   /* the payload that waits for the launch (ps5fg.c) */
+#define LOG_PATH "/data/ps5-fg/logs/ps5-fg-auto.txt"
+#define AUTO_LOCK "/data/ps5-fg/state/auto.pid"
+#define AUTOARM_FLAG "/data/ps5-fg/switches/autoarm"   /* read and removed by the payload (ps5fg.c) */
+#define LOADER_LOG "/data/ps5-fg/logs/ps5-fg-loader.txt"  /* the payload's report */
+#define LOADER_PREV "/data/ps5-fg/logs/ps5-fg-loader-prev.txt" /* the last session's report, kept when the launcher arms again */
+#define RUN_LOG "/data/ps5-fg/logs/ps5-lsfg-run.txt"      /* the module's counters: "flips=N gen=N ..." on the first line */
+#define GUARD "/data/ps5-fg/switches/guard"            /* frame generation loaded, not yet seen running properly */
+#define AUTO_STOP "/data/ps5-fg/switches/auto-stop"     /* a newer launcher asks this one to exit */
+#define ARMED_LOCK "/data/ps5-fg/state/armed.pid"   /* the payload that waits for the launch (ps5fg.c) */
+#define NOAUTO "/data/ps5-fg/switches/noauto"         /* the menu's Auto-launch OFF: launches run without frame generation */
 #define HEALTHY_GEN 300                       /* generated frames that count as "running properly" (5-10 s) */
 
 /* the payload, embedded at build time (build.sh copies it to a path without spaces) */
@@ -161,6 +163,34 @@ static int read_text(const char *path, char *buf, size_t cap) {
 static int file_has(const char *path, const char *needle) {
     static char buf[65536];
     return read_text(path, buf, sizeof(buf)) && strstr(buf, needle) != NULL;
+}
+/* why the payload stopped before the launch, for the notification (owner, 2026-12-06: "could not arm. See ..." said
+ * nothing): its last "why: " line (one/ps5fg.c why()), else - a payload from before that line existed - the line right
+ * before its "ps5-fg: done", which is where every stop writes what happened. Empty when neither is there. */
+static void loader_reason(char *res, size_t cap) {
+    static char buf[65536];
+    res[0] = 0;
+    if (cap < 2 || !read_text(LOADER_LOG, buf, sizeof(buf)))
+        return;
+    const char *w = NULL;
+    for (const char *p = buf; (p = strstr(p, "why: ")) != NULL; p += 5)
+        if (p == buf || p[-1] == '\n')
+            w = p + 5;
+    if (!w) {
+        const char *d = strstr(buf, "\nps5-fg: done");
+        if (!d)
+            return;
+        w = d;
+        while (w > buf && w[-1] != '\n')
+            w--;
+    }
+    size_t n = strcspn(w, "\r\n");
+    if (n >= cap)
+        n = cap - 1;
+    while (n > 0 && (w[n - 1] == '.' || w[n - 1] == ' '))
+        n--; /* the notification adds its own full stop */
+    memcpy(res, w, n);
+    res[n] = 0;
 }
 /* real frames the module handled so far ("flips=N" starts the run log's first line); -1 = not there yet */
 static long run_flips(void) {
@@ -300,11 +330,21 @@ static void *sensors_thread(void *arg) {
 }
 
 int main(void) {
+    /* the folders it writes in (the payload makes the rest and moves an earlier version's files in: layout.inc) */
+    (void)mkdir("/data/ps5-fg", 0777);
+    (void)mkdir("/data/ps5-fg/logs", 0777); /* every log goes here */
+    (void)mkdir("/data/ps5-fg/state", 0777);
+    (void)mkdir("/data/ps5-fg/switches", 0777);
     proc_set_name(AUTO_PROC_NAME); /* listed (and endable) in a payload manager; how a newer launcher finds this one */
     signal(SIGPIPE, SIG_IGN); /* the sender of this payload may disconnect at any time */
     raise_rights();
     (void)unlink(LOG_PATH);
     take_auto_lock();
+    /* Auto-launch OFF lasts until the launcher is started again (sent, or the console's autoload): with frame generation
+     * off the menu that switches it back is not reachable, so a new start is the way back */
+    const int was_off = rmdir(NOAUTO) == 0 || unlink(NOAUTO) == 0; /* the menu writes a folder; a file works too */
+    if (was_off)
+        logf_("Auto-launch was OFF (the menu): on again with this start\n");
     {
         pthread_t th;
         if (pthread_create(&th, NULL, sensors_thread, NULL) == 0) /* the stats overlay's readings */
@@ -314,7 +354,9 @@ int main(void) {
     printf("ps5-fg-auto: resident. Launch the game whenever you like; frame generation comes on by itself.\n"
            "Log: %s\n", LOG_PATH);
     fflush(stdout);
-    notify("Frame generation: automatic mode on.\nLaunch the game whenever you like.");
+    notify(was_off ? "Frame generation: automatic mode on (Auto-launch was OFF - on again).\nLaunch the game whenever "
+                     "you like."
+                   : "Frame generation: automatic mode on.\nLaunch the game whenever you like.");
     for (unsigned cycle = 1;; cycle++) {
         if (find_game() > 0) {
             logf_("cycle %u: the game is running - waiting for it to close (frame generation arms with the game closed)\n",
@@ -322,6 +364,17 @@ int main(void) {
             while (find_game() > 0)
                 nap(2);
             nap(2);
+        }
+        if (exists(NOAUTO)) {
+            logf_("cycle %u: Auto-launch is OFF (the menu) - this launch runs without frame generation; start the "
+                  "launcher again to turn it back on\n", cycle);
+            pid_t pid = 0;
+            while ((pid = find_game()) <= 0)
+                nap(2);
+            notify("Frame generation: Auto-launch is OFF (menu).\nSend the auto-launcher again to turn it back on.");
+            while (find_game() == pid)
+                nap(2);
+            continue;
         }
         if (exists(GUARD)) {
             (void)unlink(GUARD);
@@ -368,8 +421,16 @@ int main(void) {
             }
             if (!reported && file_has(LOADER_LOG, "ps5-fg: done")) {
                 reported = 1;
-                logf_("cycle %u: the payload stopped before the launch - see %s\n", cycle, LOADER_LOG);
-                notify("Frame generation could not arm.\nSee /data/ps5-fg-loader.txt.");
+                char reason[240], msg[400];
+                loader_reason(reason, sizeof(reason));
+                logf_("cycle %u: the payload stopped before the launch%s%s - see %s\n", cycle, reason[0] ? ": " : "",
+                      reason, LOADER_LOG);
+                if (reason[0])
+                    snprintf(msg, sizeof(msg), "Frame generation could not arm:\n%s.\n(Full report: %s)", reason,
+                             LOADER_LOG);
+                else
+                    snprintf(msg, sizeof(msg), "Frame generation could not arm.\nSee %s.", LOADER_LOG);
+                notify(msg);
             }
             nap(1);
         }
@@ -384,7 +445,7 @@ int main(void) {
             if (loaded && !healthy) {
                 /* generation switched off in the menu (gens0): no generated frames is expected, so judge the session
                  * by real frames - the module still counts them, and a bring-up crash still leaves the guard */
-                const int gen_off = exists("/data/ps5-fg-gens0");
+                const int gen_off = exists("/data/ps5-fg/switches/gens0");
                 const long n = gen_off ? run_flips() : run_generated();
                 if (n >= HEALTHY_GEN) {
                     healthy = 1;

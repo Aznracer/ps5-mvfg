@@ -65,7 +65,7 @@ struct large_rec { void *ptr; size_t size; size_t cap; bool freed; };
 static large_rec g_large[LSFG_MAX_LARGE];
 static int g_nlarge = 0;
 
-/* 2026-12-02 diagnostics: /data/ps5-heap.txt. A large request the direct chunks had no room for is written at once
+/* 2026-12-02 diagnostics: /data/ps5-fg/logs/ps5-heap.txt. A large request the direct chunks had no room for is written at once
  * (the process may not live to report it: on 13.00 the game closed inside the shader compiler when MOTION's resolve
  * grew), and lsfg_heap_dump() writes the chunks and the block table. No allocation and no formatting library here:
  * open / write / close only. At most 160 lines a session. */
@@ -91,7 +91,7 @@ static char *put_u(char *o, unsigned long long v)
 static void heap_write(const char *b, size_t n)
 {
     const int first = g_heap_notes++ == 0;
-    const int fd = open("/data/ps5-heap.txt", O_WRONLY | O_CREAT | (first ? O_TRUNC : O_APPEND), 0666);
+    const int fd = open("/data/ps5-fg/logs/ps5-heap.txt", O_WRONLY | O_CREAT | (first ? O_TRUNC : O_APPEND), 0666);
     if (fd >= 0) {
         (void)!write(fd, b, n);
         close(fd);
@@ -399,11 +399,11 @@ static bool direct_free(void *p)
 /* ---- the arena: the module's own small blocks while a shader is compiled (2026-12-02) ----
  * Small allocations go to the game's own heap (above), and in the game that heap is nearly full: on a PS5 Pro 13.00 it
  * refused a 6,848-byte request in the middle of compiling MOTION's resolve once that shader had grown from 12,958 to
- * 15,981 words (/data/ps5-heap.txt: "SYSTEM HEAP REFUSED"), and Mesa does not check - the game closed in
+ * 15,981 words (/data/ps5-fg/logs/ps5-heap.txt: "SYSTEM HEAP REFUSED"), and Mesa does not check - the game closed in
  * nir_opt_copy_prop_vars. Every compile before had fitted in what the game happened to leave free. So while a compile
- * runs (lsfg_heap_scope: MOTION's, FSR3's and the sharpening pass's pipelines) small blocks come from an arena of our
- * own instead: the 32 MiB stack of module_start's thread test, which was never freed or used again. Outside a scope
- * nothing changes; a block is recognised by its address whoever frees it, and whenever.
+ * runs (lsfg_heap_scope: LSFG's, MOTION's, FSR3's and the sharpening pass's pipelines; LSFG's since 2026-12-03) small
+ * blocks come from an arena of our own instead: the 32 MiB stack of module_start's thread test, which was never freed or
+ * used again. Outside a scope nothing changes; a block is recognised by its address whoever frees it, and whenever.
  * Size classes (16-byte steps to 1 KiB, then four an octave), a free list each, new blocks cut from the top; no
  * splitting or joining - a compile's blocks all come back at its end and the next one asks for the same sizes. With
  * no room left the request goes to the system heap as before. */
@@ -415,6 +415,8 @@ static size_t g_arena_size = 0, g_arena_used = 0, g_arena_live = 0, g_arena_live
 static void *g_arena_free[ARENA_CLASSES];
 static volatile int g_arena_scope = 0;
 static unsigned long long g_arena_allocs = 0, g_arena_full = 0;
+static unsigned long long g_arena_full_bytes = 0; /* what the requests it had no room for asked for, in all */
+static size_t g_arena_full_max = 0;               /* and the largest of them */
 
 static uint32_t arena_class(size_t size, size_t *cap)
 {
@@ -449,14 +451,36 @@ static void *arena_alloc(size_t size)
         h->magic = ARENA_MAGIC;
         h->pad = 0;
         p = h + 1;
+    } else {
+        /* 2026-12-03: no room left at the top - a free block of a larger class instead (no splitting: the rest of it
+         * idles until the block comes back to its own list), at most 4x the request (+ 4 KiB) so small requests do
+         * not eat the big blocks. The compile's live blocks peaked far below the arena (main 9a55b84 on a Pro: 18.8 of
+         * 32 MiB) while the top ran out through blocks of other sizes: 34086 requests went to the system heap - v0.8
+         * had 0, and the game's heap running out was v0.8's start-up crash on a base PS5. */
+        for (int pass = 0; pass < 2 && !p; pass++) /* then, last before the system heap, any larger free block */
+        for (uint32_t c = cls + 1; c < ARENA_CLASSES && !p; c++) {
+            void *const b = g_arena_free[c];
+            if (!b)
+                continue;
+            const size_t bcap = ((const arena_hdr *)b - 1)->cap;
+            if (pass == 0 && bcap > 4 * cap + 4096)
+                break;
+            g_arena_free[c] = *(void **)b;
+            p = b;
+            cap = bcap;
+        }
     }
     if (p) {
         g_arena_allocs++;
         g_arena_live += cap;
         if (g_arena_live > g_arena_live_peak)
             g_arena_live_peak = g_arena_live;
-    } else
+    } else {
         g_arena_full++;
+        g_arena_full_bytes += size;
+        if (size > g_arena_full_max)
+            g_arena_full_max = size;
+    }
     heap_unlock();
     return p;
 }
@@ -482,6 +506,14 @@ static bool arena_free(void *p)
     g_arena_live -= cap;
     heap_unlock();
     return true;
+}
+/* the bytes the requests it had no room for asked for (they went to the system heap), and the largest */
+extern "C" void lsfg_heap_arena_misses(unsigned long long *bytes, size_t *largest)
+{
+    heap_lock();
+    *bytes = g_arena_full_bytes;
+    *largest = g_arena_full_max;
+    heap_unlock();
 }
 /* module_start hands over a block nobody else uses (its thread test's stack) */
 extern "C" void lsfg_heap_arena(void *base, size_t size)

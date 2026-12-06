@@ -58,8 +58,9 @@ static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n) {
 }
 
 #define UP_HOST_TEST 1
-static char g_dir[256], g_psp[300], g_ours[300], g_list[300], g_flag[300], g_allow[300];
+static char g_dir[256], g_psp[300], g_ours[300], g_list[300], g_flag[300], g_allow[300], g_allow_res[300];
 #define UP_ALLOW_WEATHER g_allow
+#define UP_ALLOW_RES g_allow_res
 #define UP_PSP_XML g_psp
 #define UP_DIR g_ours
 #define UP_LIST g_list
@@ -135,9 +136,31 @@ static void test_repo_xml(const char *path) {
         }
         n++;
     }
-    CHECK(n == 9, "%d entries in the repo's XML (9 expected)", n);
+    CHECK(n == 23, "%d entries in the repo's XML (23 expected: with pssr-35, pssr-50, its jitter and texture bias, both ps5-presets, fx-lifetime, both weather patches, the four Field of view and lightgfx)", n);
     /* every built-in patch is one of the repo XML's entries, line for line (make_xml.py made both) */
     free(b);
+    /* lighter shadows: on by default on a base PS5, so combined with everything - it shares no byte with frame
+     * generation's own sites (UP_KEEP), the game check's regions, or another built-in patch */
+    int lg = -1;
+    for (int i = 0; i < GP_COUNT; i++)
+        if (strcmp(GP_PATCHES[i].id, "lightgfx") == 0)
+            lg = i;
+    CHECK(lg >= 0 && GP_PATCHES[lg].nlines == 3, "lightgfx: %d", lg);
+    for (uint32_t j = 0; lg >= 0 && j < GP_PATCHES[lg].nlines; j++) {
+        const struct gp_line *x = &GP_PATCHES[lg].lines[j];
+        const uint32_t va = x->addr - GP_BASE;
+        CHECK(va < 0x8f692dcu, "lightgfx line %u (%#x) is not in the game's code", j, x->addr);
+        for (size_t k = 0; k < sizeof(UP_KEEP) / sizeof(UP_KEEP[0]); k++)
+            CHECK(!up_overlaps(va, x->len, UP_KEEP[k].va, UP_KEEP[k].len), "lightgfx line %u overlaps %s", j,
+                  UP_KEEP[k].what);
+        for (size_t k = 0; k < sizeof(FP_REGIONS) / sizeof(FP_REGIONS[0]); k++)
+            CHECK(!up_overlaps(va, x->len, FP_REGIONS[k].va, FP_REGIONS[k].len), "lightgfx line %u in fingerprint %zu",
+                  j, k);
+        for (int i = 0; i < GP_COUNT; i++)
+            for (uint32_t m = 0; i != lg && m < GP_PATCHES[i].nlines; m++)
+                CHECK(!up_overlaps(x->addr, x->len, GP_PATCHES[i].lines[m].addr, GP_PATCHES[i].lines[m].len),
+                      "lightgfx line %u overlaps \"%s\"", j, GP_PATCHES[i].name);
+    }
     printf("repo XML: %d entries\n", n);
 }
 
@@ -300,6 +323,7 @@ static void test_apply(const char *repo_xml) {
     snprintf(g_list, sizeof(g_list), "%s/list.txt", g_dir);
     snprintf(g_flag, sizeof(g_flag), "%s/xml-", g_dir);
     snprintf(g_allow, sizeof(g_allow), "%s/allow-weather-fix", g_dir);
+    snprintf(g_allow_res, sizeof(g_allow_res), "%s/allow-res-patches", g_dir);
     mkdir(g_ours, 0777);
     size_t len;
     char *x = slurp(repo_xml, &len);
@@ -371,7 +395,14 @@ static void test_apply(const char *repo_xml) {
 
     up_load();
     CHECK(up_nfiles == 2, "files read %d (the other game's is skipped)", up_nfiles);
-    CHECK(up_n == 11 + 12, "entries %d (11 + 12: the duplicate once, Weather and the two ImageBase 0 included)", up_n);
+    CHECK(up_n == 23 + 14, "entries %d (23 + 14: the duplicate once, Weather and the two ImageBase 0 included)", up_n);
+    /* V0.10 TEST 2: the repo's own Story Mode Weather Fix entry hooks 0x0191bf25 too - on this page it points to the
+     * built-in row like any XML Weather fix */
+    CHECK(find("Story Mode Weather Fix") && find("Story Mode Weather Fix")->state == UP_NA &&
+              strcmp(find("Story Mode Weather Fix")->why, UP_CRASH_WHY) == 0,
+          "Story Mode Weather Fix (repo XML): unavailable here, the built-in row named (%d \"%s\")",
+          find("Story Mode Weather Fix") ? find("Story Mode Weather Fix")->state : -1,
+          find("Story Mode Weather Fix") ? find("Story Mode Weather Fix")->why : "");
     /* v0.6 TEST 3: the Weather fix (its hook at 0x0191bf25) is unavailable by default, with the reason */
     CHECK(find("Weather") && find("Weather")->state == UP_NA && strcmp(find("Weather")->why, UP_CRASH_WHY) == 0,
           "Weather: unavailable by default (%d \"%s\")", find("Weather") ? find("Weather")->state : -1,
@@ -386,15 +417,38 @@ static void test_apply(const char *repo_xml) {
     for (size_t i = 0; i < sizeof(on) / sizeof(on[0]); i++)
         switch_on(on[i]);
     up_load();
-    CHECK(up_want == 11, "switched on and usable: %d (11 expected)", up_want);
+    CHECK(up_want == 10, "switched on and usable: %d (10 expected: \"60 FPS\" is a frame-rate entry)", up_want);
     /* the allow switch makes the Weather fix usable again (it is switched on above), and gone again without it */
     mkdir(g_allow, 0777);
     up_load();
-    CHECK(find("Weather") && find("Weather")->state == UP_WANT && up_want == 12, "Weather: usable with the allow switch (%d, want %d)",
+    CHECK(find("Weather") && find("Weather")->state == UP_WANT && up_want == 11, "Weather: usable with the allow switch (%d, want %d)",
           find("Weather") ? find("Weather")->state : -1, up_want);
     rmdir(g_allow);
     up_load();
-    CHECK(find("Weather") && find("Weather")->state == UP_NA && up_want == 11, "Weather: unavailable again (want %d)", up_want);
+    CHECK(find("Weather") && find("Weather")->state == UP_NA && up_want == 10, "Weather: unavailable again (want %d)", up_want);
+    /* V0.9 TEST 7: entries that set the frame rate, the output size or the render share are unavailable - the mod sets
+     * these (the PS Patch System file here is the repo's XML: its frame-rate and PSSR scale entries are such entries) */
+    static const char *const RES[] = {"60 FPS", "Full refresh (60 Hz: 60 cap, 120 Hz: uncapped)", "Locked 40 FPS (120 Hz)",
+                                      "PSSR scale 35 % (1344x756 at 4K)", "PSSR scale 50 % (1920x1080 at 4K)"};
+    for (size_t i = 0; i < sizeof(RES) / sizeof(RES[0]); i++) {
+        const struct up_ent *r = find(RES[i]);
+        CHECK(r && r->state == UP_NA && strcmp(r->why, UP_RES_WHY) == 0, "%s: unavailable (%d \"%s\")", RES[i],
+              r ? r->state : -1, r ? r->why : "");
+    }
+    static const char *const NOT_RES[] = {"Motion blur off (cleaner generated frames)", "PSSR off (frame generation on backports that keep PSSR)",
+                                          "PSSR jitter 128 phases (for PSSR 35 %)", "PS5 preset on PS5 Pro with TAA", "Good"};
+    for (size_t i = 0; i < sizeof(NOT_RES) / sizeof(NOT_RES[0]); i++) {
+        const struct up_ent *r = find(NOT_RES[i]);
+        CHECK(r && strcmp(r->why, UP_RES_WHY) != 0, "%s: not a resolution / frame-rate entry (%d \"%s\")", NOT_RES[i],
+              r ? r->state : -1, r ? r->why : "");
+    }
+    /* so no player entry writes the game's frame step, and "40 LOCK" goes on by itself with 120 Hz FORCED (patches.inc) */
+    CHECK(up_wants_site(0x0afab4a0u, 4) == 0, "the frame step is not written by a player entry (no allow switch)");
+    /* the allow switch makes them usable again; it stays for the rest of this test (the apply checks write "60 FPS") */
+    mkdir(g_allow_res, 0777);
+    up_load();
+    CHECK(find("60 FPS") && find("60 FPS")->state == UP_WANT && up_want == 11, "60 FPS: usable with the allow switch (%d, want %d)",
+          find("60 FPS") ? find("60 FPS")->state : -1, up_want);
     /* 0.6: a switched-on frame-rate entry ("60 FPS" writes the game's frame step) keeps "40 LOCK" from going on by
      * itself with 120 Hz FORCED (patches.inc) */
     CHECK(up_wants_site(0x0afab4a0u, 4) == 1, "the frame step is written by a switched-on entry");
@@ -417,11 +471,15 @@ static void test_apply(const char *repo_xml) {
     CHECK(u->state == UP_APPLIED && g_mem[FP_CAVE_VA + 0x10] == 0xcc, "Cave: %d %s", u->state, u->why);
     { /* and its line is among the ranges frame generation keeps clear of (up_written_ranges, cave.inc) */
         uint32_t va[64], len[64];
-        const int n = up_written_ranges(va, len, 64);
-        int seen = 0;
-        for (int i = 0; i < n; i++)
+        const int n = up_written_ranges(va, len, 64, 0x8f69300u, 0x8f6c000u); /* cave_layout.h's CL_LO / CL_HI */
+        int seen = 0, outside = 0;
+        for (int i = 0; i < n; i++) {
             seen |= va[i] == FP_CAVE_VA + 0x10 && len[i] == 1;
+            outside += va[i] + len[i] <= 0x8f69300u || va[i] >= 0x8f6c000u;
+        }
         CHECK(seen, "the written ranges hold the Cave entry's line (%d ranges)", n);
+        CHECK(outside == 0, "only lines in the padding are listed (%d outside)", outside);
+        CHECK(up_written_ranges(va, len, 64, 0, 0xffffffffu) > n, "lines elsewhere (Good at 0x100000) are left out");
     }
     u = find("Blur clash");
     CHECK(u->state == UP_SKIPPED && strstr(u->why, "built-in"), "Blur clash: %d %s", u->state, u->why);
@@ -488,11 +546,59 @@ static void test_apply(const char *repo_xml) {
         printf("note: could not remove %s\n", g_dir);
 }
 
+/* up_psp_padding_ranges (cave.inc keeps clear of them): the padding lines of the PS Patch System's own file, switched
+ * on here or not, for this build only; lines outside [lo, hi) and the entries of our own folder are not in it */
+static void test_psp_padding(void) {
+    snprintf(g_dir, sizeof(g_dir), "/tmp/up-psp-XXXXXX");
+    if (!mkdtemp(g_dir)) {
+        CHECK(0, "mkdtemp");
+        return;
+    }
+    snprintf(g_psp, sizeof(g_psp), "%s/PPSA38500.xml", g_dir);
+    snprintf(g_ours, sizeof(g_ours), "%s/patches", g_dir);
+    snprintf(g_list, sizeof(g_list), "%s/list.txt", g_dir);
+    snprintf(g_flag, sizeof(g_flag), "%s/xml-", g_dir);
+    snprintf(g_allow, sizeof(g_allow), "%s/allow-weather-fix", g_dir);
+    mkdir(g_ours, 0777);
+#define PE(name, attrs, addr, value)                                                                                    \
+    "<Metadata Name=\"" name "\" AppVer=\"01.002.001\"" attrs "><PatchList><Line Type=\"bytes\" Address=\"" addr        \
+    "\" Value=\"" value "\"/></PatchList></Metadata>\n"
+    put(g_psp, "<Patch><TitleID><ID>PPSA38500</ID></TitleID>\n" /* */
+               PE("Weather", "", "0x0936a400", "803d49c9820400")
+               PE("Straddles the code end", "", "0x093692f0", "cccccccccccccccccccccccccccccccccccccccc")
+               PE("Not in the padding", "", "0x00500000", "90")
+               PE("Base zero", " ImageBase=\"0x0\"", "0x08f6b100", "cc")
+               PE("Other elf", " AppElf=\"libfoo.prx\"", "0x0936b200", "cc")
+               "<Metadata Name=\"Old version\" AppVer=\"01.000.000\"><PatchList>"
+               "<Line Type=\"bytes\" Address=\"0x0936b300\" Value=\"cc\"/></PatchList></Metadata>\n"
+               "</Patch>\n");
+    char p[400];
+    snprintf(p, sizeof(p), "%s/ours.xml", g_ours);
+    put(p, "<Patch><TitleID><ID>PPSA38500</ID></TitleID>\n" PE("Ours in the padding", "", "0x0936b400", "cc") "</Patch>\n");
+#undef PE
+    up_load();
+    CHECK(up_nfiles == 2 && up_n == 7, "files %d entries %d (2 and 7 expected)", up_nfiles, up_n);
+    uint32_t va[16], len[16];
+    const int n = up_psp_padding_ranges(va, len, 16, 0x8f69300u, 0x8f6c000u);
+    CHECK(n == 3, "padding lines %d (3 expected)", n);
+    const uint32_t want_va[3] = {0x8f6a400u, 0x8f692f0u, 0x8f6b100u}, want_len[3] = {7, 20, 1};
+    for (int i = 0; i < 3 && i < n; i++)
+        CHECK(va[i] == want_va[i] && len[i] == want_len[i], "padding line %d: %#x+%u (%#x+%u expected)", i, va[i],
+              len[i], want_va[i], want_len[i]);
+    CHECK(up_psp_padding_ranges(va, len, 1, 0x8f69300u, 0x8f6c000u) == 1, "at most cap lines");
+    char cmd[400];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);
+    if (system(cmd) != 0)
+        printf("note: could not remove %s\n", g_dir);
+    printf("PS Patch System padding lines done\n");
+}
+
 int main(int argc, char **argv) {
     const char *repo_xml = argc > 1 ? argv[1] : "patches/PPSA38500.xml";
     test_repo_xml(repo_xml);
     test_edges();
     test_apply(repo_xml);
+    test_psp_padding();
     printf("%s (%d failure%s)\n", g_fail ? "FAIL" : "PASS", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;
 }

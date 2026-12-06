@@ -6,22 +6,31 @@
  * generators' analysis (motion, optical flow, the HUD check) never sees sharpened edges.
  *
  * Two ways, per block:
- *   - Sharpened once (2026-12-02; MOTION and FSR3 with 8-bit buffers): one dispatch, before the generator records -
- *     the ring's frame -> its picture. The generator's resolve then reads the two sharpened pictures instead of the
+ *   - Sharpened once (2026-12-02; MOTION and FSR3, 10-bit buffers too since 2026-12-03): one dispatch, before the
+ *     generator records - the ring's frame -> its picture. The generator's resolve then reads the two sharpened pictures instead of the
  *     ring's frames (its own descriptor sets over them: mvfg_post_sets / fsr3_post_sets), so the generated frames are
  *     built from sharpened pixels and need no pass of their own. Before, a block ran five full-screen dispatches (the
  *     real frame, and each generated frame through a scratch image and back): about 2.5 fps of a PS5 Pro's 40 in
  *     MOTION (36.6 with the real frame's dispatch alone, 35.2 with all five, measured with the profiling switches).
- *   - As before (LSFG, the hybrid, 10-bit buffers): the real frame -> its picture, then each generated frame
+ *   - With 10-bit buffers the pictures hold the same 2:10:10:10 words as the ring (post_rcas.comp packs them back), so
+ *     MOTION's resolve unpacks them as it does the ring's (mvfg.comp px()); FSR3 with hardware 10-bit reads them
+ *     through their own 2_10_10_10 raw views, swapped in for the ring's right before its resolves (lsfg_hdr.inc
+ *     fsr3_post_hw_views), in software 10-bit as bytes. /data/ps5-fg/switches/sharp1-hdr-off (live) keeps the old way there.
+ *     (10-bit was left out at first for the raw views: FSR3's ring views carry format 50 while it records.)
+ *   - As before (LSFG, the 2-picture fallback): the real frame -> its picture, then each generated frame
  *     OutputView(g, target) -> the picture nobody reads now -> OutputView(g, target). That picture is slot r + 1:
  *     frame seq - 2's, whose presentation is over before this block may run.
  *   - Uses 0 ps5vk raw-view slots: temporarily clears lsfg_hdr's format-50 overrides while recording post dispatches
  *     and restores them right after, so post_rcas.comp always reads/writes exact raw 32-bit pixels (SDR or 2:10:10:10).
- *   - Degrades cleanly to disabled on OOM.
+ *     (FSR3's resolve, sharpened once with hardware 10-bit, puts two pictures in its own 5 slots, not more.)
+ *   - Degrades cleanly on OOM: tries 3 pictures (~96 MiB, sharpened-once capable), falls back to 2 pictures (~64 MiB,
+ *     reusing picture[target] as generated-frame scratch before sharpening the real frame) if the 3rd fails, or disables
+ *     cleanly if fewer than 2 can be allocated.
  *
  * Live switches (also exposed in menu.inc):
- *   /data/ps5-fg-rcas-low | -med | -high        (default: OFF)
- *   /data/ps5-fg-color-subtle | -vivid | -cinema (default: OFF) */
+ *   /data/ps5-fg/switches/rcas-low | -med | -high        (default: OFF)
+ *   /data/ps5-fg/switches/color-subtle | -vivid | -cinema (default: OFF)
+ *   /data/ps5-fg/switches/sharp1-hdr-off                  (default: sharpened once with 10-bit buffers too) */
 
 #include "post_spv.h"
 
@@ -51,7 +60,8 @@ struct post_push
 static bool g_post_ready = false;
 static volatile int g_post_rcas = 0;  /* 0 = OFF, 1 = LOW, 2 = MED, 3 = HIGH */
 static volatile int g_post_color = 0; /* 0 = OFF, 1 = SUBTLE, 2 = VIVID, 3 = CINEMA */
-static uint64_t g_post_blocks = 0, g_post_dispatches = 0, g_post_once_blocks = 0;
+static uint64_t g_post_blocks = 0, g_post_dispatches = 0, g_post_once_blocks = 0, g_post_once_hdr_blocks = 0;
+static volatile bool g_post_once_hdr = true; /* sharpened once with 10-bit buffers (opt-out: /data/ps5-fg/switches/sharp1-hdr-off) */
 
 static VkPipeline g_post_pipe[POST_PASSES] = {};
 static VkPipelineLayout g_post_playout[POST_PASSES] = {};
@@ -62,6 +72,7 @@ static VkImage g_post_img[3] = {};
 static VmaAllocation g_post_img_alloc[3] = {};
 static VkImageView g_post_view[3] = {};
 static void *g_post_mapped[3] = {};
+static int g_post_imgs = 0; /* 3: full (~96 MiB, sharpened once); 2: base-PS5 fallback (~64 MiB, 5 dispatches) */
 /* the frame count whose sharpened picture a slot holds, as recorded (a block that never ran wrote nothing: the next
  * block asks whether it ran) */
 static uint64_t g_post_slot_count[3] = {~0ull, ~0ull, ~0ull};
@@ -69,8 +80,9 @@ static uint64_t g_post_slot_count[3] = {~0ull, ~0ull, ~0ull};
 static VkBuffer g_post_dummy_tags = VK_NULL_HANDLE;
 static VmaAllocation g_post_dummy_tags_alloc = VK_NULL_HANDLE;
 
-static VkDescriptorSet g_post_set_real[3] = {};       /* [ring slot]: the ring's frame -> its picture */
-static VkDescriptorSet g_post_set_gen[3][2][2] = {};  /* [ring slot][gen][target]: a generated frame -> picture slot + 1 */
+static VkDescriptorSet g_post_set_real[3] = {};       /* [ring slot]: the ring's frame -> its picture (3-img mode) */
+static VkDescriptorSet g_post_set_real_2[3][2] = {};  /* [ring slot][target]: ring's frame -> picture[t] (2-img mode) */
+static VkDescriptorSet g_post_set_gen[3][2][2] = {};  /* [ring slot][gen][target]: a generated frame -> scratch */
 static VkDescriptorSet g_post_set_copy[3][2][2] = {}; /* ... and back */
 
 static bool post_create_pass(VkDevice device, int pass, const VkDescriptorType *types, uint32_t n)
@@ -110,7 +122,7 @@ static bool post_create_pass(VkDevice device, int pass, const VkDescriptorType *
     ci.layout = g_post_playout[pass];
     const VkResult rc = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &g_post_pipe[pass]);
     if (rc != VK_SUCCESS)
-        flog("/data/ps5-worker.txt", "post: pipeline pass %d FAILED (rc %d)\n", pass, (int)rc);
+        flog("/data/ps5-fg/logs/ps5-worker.txt", "post: pipeline pass %d FAILED (rc %d)\n", pass, (int)rc);
     return rc == VK_SUCCESS;
 }
 
@@ -154,7 +166,7 @@ static bool post_create_image(VkDevice device, VmaAllocator allocator, bool tile
         vkGetImageMemoryRequirements(device, img, &req);
         if (!info.pMappedData || req.alignment < 0x200000ull || req.size < POST_FRAME_BYTES)
         {
-            flog("/data/ps5-worker.txt",
+            flog("/data/ps5-fg/logs/ps5-worker.txt",
                  "post: tiled real_post unusable (mapped %p align %llu size %llu)\n",
                  info.pMappedData, (unsigned long long)req.alignment, (unsigned long long)req.size);
             vmaDestroyImage(allocator, img, alloc);
@@ -197,6 +209,7 @@ static void post_cleanup_resources(VkDevice device, VmaAllocator allocator)
         g_post_img_alloc[r] = VK_NULL_HANDLE;
         g_post_mapped[r] = nullptr;
     }
+    g_post_imgs = 0;
     if (g_post_dummy_tags)
     {
         vmaDestroyBuffer(allocator, g_post_dummy_tags, g_post_dummy_tags_alloc);
@@ -207,7 +220,7 @@ static void post_cleanup_resources(VkDevice device, VmaAllocator allocator)
 
 static void post_rcas_init(VkDevice device, VmaAllocator allocator)
 {
-    const char *const L = "/data/ps5-worker.txt";
+    const char *const L = "/data/ps5-fg/logs/ps5-worker.txt";
     if (!g_backend)
     {
         flog(L, "post: needs g_backend\n");
@@ -228,16 +241,21 @@ static void post_rcas_init(VkDevice device, VmaAllocator allocator)
         return;
     }
 
-    bool ok_res = true;
-    for (int r = 0; r < 3 && ok_res; r++)
-        ok_res = post_create_image(device, allocator, true, &g_post_img[r], &g_post_img_alloc[r], &g_post_view[r],
-                                   &g_post_mapped[r]);
-    if (!ok_res)
+    int n_imgs = 0;
+    for (int r = 0; r < 3; r++)
+    {
+        if (!post_create_image(device, allocator, true, &g_post_img[r], &g_post_img_alloc[r], &g_post_view[r],
+                               &g_post_mapped[r]))
+            break;
+        n_imgs++;
+    }
+    if (n_imgs < 2)
     {
         post_cleanup_resources(device, allocator);
         flog(L, "post: 4K image alloc failed (OOM?) -> RCAS/color disabled cleanly\n");
         return;
     }
+    g_post_imgs = n_imgs;
 
     VkBuffer tags_buf = g_fg_tags;
     if (tags_buf == VK_NULL_HANDLE)
@@ -262,8 +280,9 @@ static void post_rcas_init(VkDevice device, VmaAllocator allocator)
     }
 
     {
-        /* its own 27 sets, and the generators' resolve sets over the three pictures (MOTION 12, FSR3 36) */
-        VkDescriptorPoolSize ps[4] = {{SI, 160}, {SB, 112}, {ST, 96}, {CS, 144}};
+        /* its own 27 sets, and the generators' resolve sets over the three pictures (MOTION 12, FSR3 36), with the UI
+         * masks (main) and #153's sets: both sides' additions (a larger pool costs next to nothing) */
+        VkDescriptorPoolSize ps[4] = {{SI, 160}, {SB, 224}, {ST, 96}, {CS, 144}};
         VkDescriptorPoolCreateInfo ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         ci.maxSets = 80;
         ci.poolSizeCount = 4;
@@ -287,33 +306,74 @@ static void post_rcas_init(VkDevice device, VmaAllocator allocator)
 
     fg_writer w;
     bool sets = true;
-    for (int r = 0; r < 3; r++)
+    if (g_post_imgs == 3)
     {
-        const VkImageView fv = g_backend->FrameView((uint64_t)r);
-        g_post_set_real[r] = fv ? alloc_set(POST_P_RCAS) : VK_NULL_HANDLE;
-        if (!g_post_set_real[r]) { sets = false; continue; }
-        w.begin(g_post_set_real[r]);
-        w.image(SI, fv);
-        w.buffer(tags_buf, 64u);
-        w.image(ST, g_post_view[r]);
-        w.commit(device);
+        for (int r = 0; r < 3; r++)
+        {
+            const VkImageView fv = g_backend->FrameView((uint64_t)r);
+            g_post_set_real[r] = fv ? alloc_set(POST_P_RCAS) : VK_NULL_HANDLE;
+            if (!g_post_set_real[r]) { sets = false; continue; }
+            w.begin(g_post_set_real[r]);
+            w.image(SI, fv);
+            w.buffer(tags_buf, 64u);
+            w.image(ST, g_post_view[r]);
+            w.commit(device);
+            for (int g = 0; g < 2; g++)
+                for (int t = 0; t < 2; t++)
+                {
+                    const VkImageView ov = g_backend->OutputView((uint32_t)g, (uint32_t)t);
+                    const VkImageView tmp = g_post_view[(r + 1) % 3];
+                    if (!ov) { sets = false; continue; }
+                    g_post_set_gen[r][g][t] = alloc_set(POST_P_RCAS);
+                    g_post_set_copy[r][g][t] = alloc_set(POST_P_COPY);
+                    if (!g_post_set_gen[r][g][t] || !g_post_set_copy[r][g][t]) { sets = false; continue; }
+                    w.begin(g_post_set_gen[r][g][t]);
+                    w.image(SI, ov);
+                    w.buffer(tags_buf, 64u);
+                    w.image(ST, tmp);
+                    w.commit(device);
+
+                    w.begin(g_post_set_copy[r][g][t]);
+                    w.image(SI, tmp);
+                    w.image(ST, ov);
+                    w.commit(device);
+                }
+        }
+    }
+    else
+    {
+        /* 2-picture ~64 MiB fallback: reuse g_post_view[t] as generated-frame scratch before sharpening the real frame */
+        for (int r = 0; r < 3; r++)
+        {
+            const VkImageView fv = g_backend->FrameView((uint64_t)r);
+            if (!fv) { sets = false; continue; }
+            for (int t = 0; t < 2; t++)
+            {
+                g_post_set_real_2[r][t] = alloc_set(POST_P_RCAS);
+                if (!g_post_set_real_2[r][t]) { sets = false; continue; }
+                w.begin(g_post_set_real_2[r][t]);
+                w.image(SI, fv);
+                w.buffer(tags_buf, 64u);
+                w.image(ST, g_post_view[t]);
+                w.commit(device);
+            }
+        }
         for (int g = 0; g < 2; g++)
             for (int t = 0; t < 2; t++)
             {
                 const VkImageView ov = g_backend->OutputView((uint32_t)g, (uint32_t)t);
-                const VkImageView tmp = g_post_view[(r + 1) % 3];
                 if (!ov) { sets = false; continue; }
-                g_post_set_gen[r][g][t] = alloc_set(POST_P_RCAS);
-                g_post_set_copy[r][g][t] = alloc_set(POST_P_COPY);
-                if (!g_post_set_gen[r][g][t] || !g_post_set_copy[r][g][t]) { sets = false; continue; }
-                w.begin(g_post_set_gen[r][g][t]);
+                g_post_set_gen[0][g][t] = alloc_set(POST_P_RCAS);
+                g_post_set_copy[0][g][t] = alloc_set(POST_P_COPY);
+                if (!g_post_set_gen[0][g][t] || !g_post_set_copy[0][g][t]) { sets = false; continue; }
+                w.begin(g_post_set_gen[0][g][t]);
                 w.image(SI, ov);
                 w.buffer(tags_buf, 64u);
-                w.image(ST, tmp);
+                w.image(ST, g_post_view[t]);
                 w.commit(device);
 
-                w.begin(g_post_set_copy[r][g][t]);
-                w.image(SI, tmp);
+                w.begin(g_post_set_copy[0][g][t]);
+                w.image(SI, g_post_view[t]);
                 w.image(ST, ov);
                 w.commit(device);
             }
@@ -327,11 +387,20 @@ static void post_rcas_init(VkDevice device, VmaAllocator allocator)
     }
 
     g_post_ready = true;
-    const bool once = mvfg_post_sets(device, g_post_pool, g_post_view);
-    flog(L, "post: FidelityFX RCAS + color READY (%llu ms; pictures %p / %p / %p, ~96 MiB, 0 raw-view slots); MOTION "
-            "sharpened once: %s\n",
-         (unsigned long long)(TSC_NS(c0, tsc()) / 1000000ull), g_post_mapped[0], g_post_mapped[1], g_post_mapped[2],
-         once ? "yes (one dispatch a block)" : "no (its sets failed: five dispatches a block)");
+    if (g_post_imgs == 3)
+    {
+        const bool once = mvfg_post_sets(device, g_post_pool, g_post_view);
+        flog(L, "post: FidelityFX RCAS + color READY (%llu ms; pictures %p / %p / %p, ~96 MiB, 0 raw-view slots); MOTION "
+                "sharpened once: %s\n",
+             (unsigned long long)(TSC_NS(c0, tsc()) / 1000000ull), g_post_mapped[0], g_post_mapped[1], g_post_mapped[2],
+             once ? "yes (one dispatch a block)" : "no (its sets failed: five dispatches a block)");
+    }
+    else
+    {
+        flog(L, "post: FidelityFX RCAS + color READY (%llu ms; 2 pictures %p / %p, ~64 MiB fallback, 0 raw-view slots; "
+                "five dispatches a block)\n",
+             (unsigned long long)(TSC_NS(c0, tsc()) / 1000000ull), g_post_mapped[0], g_post_mapped[1]);
+    }
 }
 
 static int post_rcas_ring_slot(const void *frame_mapped)
@@ -356,38 +425,51 @@ static void post_rcas_defer(VkDevice device, VmaAllocator allocator)
 }
 static void post_rcas_poll(void)
 {
-    const int rcas = sw_on("/data/ps5-fg-rcas-high") ? 3
-                   : sw_on("/data/ps5-fg-rcas-med") ? 2
-                   : sw_on("/data/ps5-fg-rcas-low") ? 1 : 0;
-    const int color = sw_on("/data/ps5-fg-color-cinema") ? 3
-                    : sw_on("/data/ps5-fg-color-vivid") ? 2
-                    : sw_on("/data/ps5-fg-color-subtle") ? 1 : 0;
+    const int rcas = sw_on("/data/ps5-fg/switches/rcas-high") ? 3
+                   : sw_on("/data/ps5-fg/switches/rcas-med") ? 2
+                   : sw_on("/data/ps5-fg/switches/rcas-low") ? 1 : 0;
+    const int color = sw_on("/data/ps5-fg/switches/color-cinema") ? 3
+                    : sw_on("/data/ps5-fg/switches/color-vivid") ? 2
+                    : sw_on("/data/ps5-fg/switches/color-subtle") ? 1 : 0;
     if ((rcas || color) && !g_post_tried && g_post_dev != VK_NULL_HANDLE)
     {
         g_post_tried = true;
-        flog("/data/ps5-worker.txt", "post: RCAS / color switched on - building it now (once a session)\n");
+        flog("/data/ps5-fg/logs/ps5-worker.txt", "post: RCAS / color switched on - building it now (once a session)\n");
         lsfg_heap_scope(1); /* the compiler's small blocks from our own arena, not the game's heap (heap.cpp) */
         post_rcas_init(g_post_dev, g_post_alloc);
         lsfg_heap_scope(-1);
     }
 #if G6_FSR3
-    /* FSR3's resolve sets over the pictures: once both are built, whichever came first */
+    /* FSR3's resolve sets over the pictures: once both are built, whichever came first (3-picture mode only) */
     static bool fsr3_tried = false;
-    if (g_post_ready && g_fsr3_fi_ready && !fsr3_tried)
+    if (g_post_ready && g_post_imgs == 3 && g_fsr3_fi_ready && !fsr3_tried)
     {
         fsr3_tried = true;
         const bool once = fsr3_post_sets(g_post_dev, g_post_pool, g_post_view);
-        flog("/data/ps5-worker.txt", "post: FSR3 sharpened once: %s\n",
-             once ? "yes (one dispatch a block)" : "no (its sets failed: five dispatches a block)");
+        /* with hardware 10-bit its resolve reads them through their own 2_10_10_10 raw views (lsfg_hdr.inc) */
+        const bool hw10 = once && lh_post_views(g_post_view, g_post_mapped);
+        flog("/data/ps5-fg/logs/ps5-worker.txt", "post: FSR3 sharpened once: %s; with hardware 10-bit: %s\n",
+             once ? "yes (one dispatch a block)" : "no (its sets failed: five dispatches a block)",
+             hw10 ? "yes (the pictures' 2_10_10_10 views)" : "no (five dispatches a block)");
     }
 #endif
+    const bool once_hdr = !sw_on("/data/ps5-fg/switches/sharp1-hdr-off"); /* opt-out */
+    static bool once_hdr_logged = false;
+    if (once_hdr != g_post_once_hdr || !once_hdr_logged)
+    {
+        once_hdr_logged = true;
+        g_post_once_hdr = once_hdr;
+        flog("/data/ps5-fg/logs/ps5-worker.txt", "live: sharpened once with 10-bit buffers %s\n",
+             once_hdr ? "ON (MOTION / FSR3 build their frames from the sharpened pictures)"
+                      : "off (/data/ps5-fg/switches/sharp1-hdr-off: five dispatches a block, as before)");
+    }
     if (rcas != g_post_rcas || color != g_post_color)
     {
         static const char *const kRcasNames[4] = {"OFF", "LOW", "MED", "HIGH"};
         static const char *const kColorNames[4] = {"OFF", "SUBTLE", "VIVID", "CINEMA"};
         g_post_rcas = rcas;
         g_post_color = color;
-        flog("/data/ps5-worker.txt", "live: post RCAS %s, color %s%s\n",
+        flog("/data/ps5-fg/logs/ps5-worker.txt", "live: post RCAS %s, color %s%s\n",
              kRcasNames[rcas], kColorNames[color], g_post_ready ? "" : " (post_rcas unavailable)");
     }
 }
@@ -441,15 +523,41 @@ static int post_rcas_once(VkCommandBuffer cmd, uint64_t seq, int ring_idx, bool 
     (void)gen_fsr3;
 #endif
     const bool mv = gen_mvfg && g_fg_post_sets;
-    if (!post_wanted(ring_idx) || g_fg_hdr || g_lh_installed || FG_PROF(10) || (!fs && !mv))
+    if (g_post_imgs < 3 || !post_wanted(ring_idx) || FG_PROF(10) || (!fs && !mv))
         return -1;
-    const uint64_t count = g_backend->Count(); /* the count the generator's record is about to give this frame */
+    /* 10-bit buffers: the pictures hold the ring's packed words. MOTION unpacks them itself; FSR3 with hardware 10-bit
+     * needs their raw views (fsr3_post_hw_views), without it (lsfg-hdr unavailable) it unpacks them too. */
+    /* (t36 review) only once the output has settled: the game's buffers and ours registered in the same format, no
+     * pause for a format change pending. The moment HDR is switched on in-game, the detector says 10-bit while our
+     * buffers (and FSR3's ring views) are still 8-bit until the pause takes hold, and a block recorded then with the
+     * pictures' 10-bit views crashed the game (base PS5, 4.51, FSR3, hardware 10-bit). The old way meanwhile, as
+     * test27 shows it survives the switch. */
+    const bool hdr_settled = g_fg_reg_fmt == (g_fg_hdr ? 1 : 0) && !g_fg_fmt_block && !g_fg_veto_clash;
+#if G6_FSR3
+    if (g_fg_hdr && (!g_post_once_hdr || !hdr_settled || (fs && g_fsr3_hw_hdr && !g_lh_post_ok)))
+        return -1;
+#else
+    if (g_fg_hdr && (!g_post_once_hdr || !hdr_settled))
+        return -1;
+#endif
+    /* the count the generator's record is about to give this frame */
+#if G6_FSR3
+    const uint64_t count = g_backend->Count();
+#else
+    const uint64_t count = g_backend->Count();
+#endif
     if ((int)(count % 3) != ring_idx)
         return -1;
     /* the HUD's state for the sharpening (skip_rcas_hud): the HUD check of this block has not run yet at this point
      * of the stream, the one of the block before has - a frame's lag on a HUD that appears or goes */
     const post_push pc = post_constants(seq - 1);
     const int prev = (ring_idx + 2) % 3;
+    /* ps5vk builds image descriptors at record time: the ring's format-50 raw views (FSR3, hardware 10-bit) off for
+     * these dispatches, which read and write raw words, and back for the generator's passes (post_rcas_record too) */
+    const uint32_t save_inst = g_lh_installed;
+    const uint32_t save_fmt = g_lh_installed_fmt;
+    if (save_inst)
+        lh_install(0, 0);
     /* the frame before: its own block sharpened it - unless that block did not run, or did not sharpen (the pass
      * just switched on, another generator until now). Then here, from the ring: it still holds that frame. */
     if (!(prev_ran && g_post_slot_count[prev] == count - 1))
@@ -460,12 +568,15 @@ static int post_rcas_once(VkCommandBuffer cmd, uint64_t seq, int ring_idx, bool 
     }
     post_dispatch(cmd, POST_P_RCAS, g_post_set_real[ring_idx], pc);
     g_post_slot_count[ring_idx] = count;
+    if (save_inst)
+        lh_install(save_inst, save_fmt);
     g_fg_post_pre = mv;
 #if G6_FSR3
     g_fsr3_post_pre = fs;
 #endif
     g_post_blocks++;
     g_post_once_blocks++;
+    g_post_once_hdr_blocks += g_fg_hdr ? 1u : 0u;
     g_post_dispatches++;
     return ring_idx;
 }
@@ -489,17 +600,34 @@ static int post_rcas_record(VkCommandBuffer cmd, uint64_t seq, int ring_idx, uin
     const uint32_t t = target & 1u;
     const uint32_t ng = gen_count > 2u ? 2u : gen_count;
 
-    /* 1. Real frame: FrameView(ring_idx) -> its picture (input ring stays untouched for next frame's FG/OF) */
-    post_dispatch(cmd, POST_P_RCAS, g_post_set_real[ring_idx], pc);
-    g_post_slot_count[ring_idx] = g_backend->Count() - 1; /* the generator's record has counted this frame */
-
-    /* 2. Generated frames: OutputView(g, t) -> picture slot + 1 (frame seq - 2's: shown long ago) -> OutputView(g, t) */
-    for (uint32_t g = 0; g < ng && !FG_PROF(6); g++)
+    int out_slot;
+    if (g_post_imgs == 3)
     {
-        post_dispatch(cmd, POST_P_RCAS, g_post_set_gen[ring_idx][g][t], pc);
-        if (!FG_PROF(7))
-            post_dispatch(cmd, POST_P_COPY, g_post_set_copy[ring_idx][g][t], pc);
-        g_post_slot_count[(ring_idx + 1) % 3] = ~0ull;
+        /* 1. Real frame: FrameView(ring_idx) -> its picture (input ring stays untouched for next frame's FG/OF) */
+        post_dispatch(cmd, POST_P_RCAS, g_post_set_real[ring_idx], pc);
+        g_post_slot_count[ring_idx] = g_backend->Count() - 1; /* the generator's record has counted this frame */
+
+        /* 2. Generated frames: OutputView(g, t) -> picture slot + 1 (frame seq - 2's: shown long ago) -> OutputView(g, t) */
+        for (uint32_t g = 0; g < ng && !FG_PROF(6); g++)
+        {
+            post_dispatch(cmd, POST_P_RCAS, g_post_set_gen[ring_idx][g][t], pc);
+            if (!FG_PROF(7))
+                post_dispatch(cmd, POST_P_COPY, g_post_set_copy[ring_idx][g][t], pc);
+            g_post_slot_count[(ring_idx + 1) % 3] = ~0ull;
+        }
+        out_slot = ring_idx;
+    }
+    else
+    {
+        /* 2-picture fallback (~64 MiB): generated frames first using g_post_view[t] as scratch, real frame last */
+        for (uint32_t g = 0; g < ng && !FG_PROF(6); g++)
+        {
+            post_dispatch(cmd, POST_P_RCAS, g_post_set_gen[0][g][t], pc);
+            if (!FG_PROF(7))
+                post_dispatch(cmd, POST_P_COPY, g_post_set_copy[0][g][t], pc);
+        }
+        post_dispatch(cmd, POST_P_RCAS, g_post_set_real_2[ring_idx][t], pc);
+        out_slot = (int)t;
     }
 
     if (save_inst)
@@ -507,15 +635,17 @@ static int post_rcas_record(VkCommandBuffer cmd, uint64_t seq, int ring_idx, uin
 
     g_post_blocks++;
     g_post_dispatches += 1u + 2u * ng;
-    return ring_idx;
+    return out_slot;
 }
 
 static void post_rcas_counters_append(void)
 {
     static const char *const kRcasNames[4] = {"OFF", "LOW", "MED", "HIGH"};
     static const char *const kColorNames[4] = {"OFF", "SUBTLE", "VIVID", "CINEMA"};
-    flog("/data/ps5-lsfg-run.txt", "post: %s | rcas %s color %s | blocks %llu (sharpened once %llu) dispatches %llu\n",
+    flog("/data/ps5-fg/logs/ps5-lsfg-run.txt",
+         "post: %s | rcas %s color %s | blocks %llu (sharpened once %llu, 10-bit %llu%s) dispatches %llu\n",
          g_post_ready ? "ready" : "unavailable", kRcasNames[g_post_rcas], kColorNames[g_post_color],
          (unsigned long long)g_post_blocks, (unsigned long long)g_post_once_blocks,
+         (unsigned long long)g_post_once_hdr_blocks, g_post_once_hdr ? "" : ", off for 10-bit",
          (unsigned long long)g_post_dispatches);
 }
