@@ -1026,7 +1026,7 @@ static void game_fps_read(void)
          * at 30, one generated frame each - a steady 60 on screen for a game that wanders between 30 and 60, at once
          * (the output goes to 60 Hz at the next launch; at 120 Hz each frame is shown twice meanwhile) */
         g_game_step = 0;
-        if (data_flag("/data/ps5-fg/switches/any-60hz"))
+        if (data_flag(any_sw("any-60hz")))
             g_game_fps = 30, g_game_fps_why = "another game, 30-60: held at 30, 60 on screen";
         else
             g_game_fps = 0, g_game_fps_why = "another game (not GTA VI): it paces itself - no cap of ours";
@@ -1254,8 +1254,8 @@ static void poll_live_switches(void)
     {
         /* 120 Hz output: 40 -> 120 (two generated frames, the game held at 40); /data/ps5-fg/switches/any-gens1: 60 -> 120 */
         const double ohz = g_vblank_ticks ? (double)g_tsc_hz / (double)g_vblank_ticks : 0.0;
-        want = sw_on("/data/ps5-fg/switches/any-off") ? 0
-               : (ohz > 100.0 && !sw_on("/data/ps5-fg/switches/any-gens1") && !sw_on("/data/ps5-fg/switches/any-60hz")) ? 2
+        want = sw_on(any_sw("any-off")) ? 0
+               : (ohz > 100.0 && !sw_on(any_sw("any-gens1")) && !sw_on(any_sw("any-60hz"))) ? 2
                                                                                                                          : 1;
     }
     /* the frame-rate lock at once, and the game's frame rate read again (a change retimes the limiter) */

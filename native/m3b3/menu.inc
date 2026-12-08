@@ -1030,7 +1030,8 @@ static void menu_render_write(void)
 static int menu_mode_from_switches(void)
 {
     if (any_game()) /* any game: its own switches (GTA VI's frame-rate and 120 Hz patches are not touched) */
-        return flag_on("any-off") ? MODE_OFF : flag_on("any-60hz") ? MODE_30_60 : flag_on("any-gens1") ? MODE_60_120
+        return flag_on(any_flag("any-off")) ? MODE_OFF : flag_on(any_flag("any-60hz")) ? MODE_30_60
+               : flag_on(any_flag("any-gens1")) ? MODE_60_120
                                                                                                  : MODE_40_120;
     const int g = flag_on("gens0") ? 2 : flag_on("gens1") ? 1 : 0;
     const int fps = flag_on("patch-fps-unlock") ? 1 : flag_on("patch-fps-40") ? 2 : flag_on("patch-fps-full") ? 3 : 0;
@@ -1051,7 +1052,7 @@ static int menu_mode_from_switches(void)
 static bool menu_hz_wanted(void)
 {
     if (any_game())
-        return !flag_on("any-60hz") && !g_any_no120;
+        return !flag_on(any_flag("any-60hz")) && !g_any_no120;
     const int m = g_ival[IT_MODE];
     return m == MODE_OTHER ? flag_on("patch-120hz") : m == MODE_40_120 || m == MODE_60_120;
 }
@@ -1137,9 +1138,9 @@ static void menu_write_switches(void)
         /* any game: all three live; 30 -> 60 also leaves the output at 60 Hz from the next launch */
         if (mode != MODE_OTHER)
         {
-            flag_set("any-off", mode == MODE_OFF || mode == MODE_UNLOCKED);
-            flag_set("any-gens1", mode == MODE_60_120);
-            flag_set("any-60hz", mode == MODE_30_60);
+            flag_set(any_flag("any-off"), mode == MODE_OFF || mode == MODE_UNLOCKED);
+            flag_set(any_flag("any-gens1"), mode == MODE_60_120);
+            flag_set(any_flag("any-60hz"), mode == MODE_30_60);
         }
     }
     else if (mode != MODE_OTHER)
@@ -1275,7 +1276,7 @@ static void menu_hz_bringup(int32_t handle)
     g_hz_handle = handle;
     bool want = flag_on("patch-120hz");
     if (any_game())
-        want = !flag_on("any-60hz") && !g_any_no120; /* any game: 120 Hz output when the screen offers it */
+        want = !flag_on(any_flag("any-60hz")) && !g_any_no120; /* any game: 120 Hz output when the screen offers it */
     g_hz_applied = want ? 1 : 0;
     if (menu_hz_apply(handle, want, "bring-up"))
     {

@@ -238,6 +238,24 @@ static inline bool any_game(void) { return g_any_mode != 0; }
 #define REG_STRUCT_ADDR    (g_any_mode ? g_any_reg : GAME_BASE + 0xe7c6000) /* m2r reghook's reg_shared (VA_DATA) */
 #define SETFLIP_GOT_ADDR   (g_any_mode ? g_any_setflip_got : GAME_BASE + 0xa3eb6c0) /* sceAgcDcbSetFlip GOT (VADDR 0xa3eb6c0; runtime 0xa7eb6c0 per the payload logs) */
 static char g_any_title[16] = {0}; /* any game: its title ID (per-game switches) */
+/* any game: a switch of this game's own, "<name>-<title ID>" (the Mode row, anti-lag): one game's setting is not
+ * another's. Rotating buffers, so a few may be used in one expression. */
+static const char *any_flag(const char *name)
+{
+    static char buf[4][40];
+    static unsigned n = 0;
+    char *b = buf[n++ & 3u];
+    snprintf(b, sizeof(buf[0]), "%s-%s", name, g_any_title[0] ? g_any_title : "any");
+    return b;
+}
+static const char *any_sw(const char *name)
+{
+    static char buf[4][72];
+    static unsigned n = 0;
+    char *b = buf[n++ & 3u];
+    snprintf(b, sizeof(buf[0]), "/data/ps5-fg/switches/%s", any_flag(name));
+    return b;
+}
 /* anti-lag's switch: GTA VI's own, or one per game (any game: antilag-<title ID>, off unless set) */
 static const char *antilag_flag(void)
 {
