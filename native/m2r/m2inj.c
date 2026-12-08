@@ -75,6 +75,12 @@ static unsigned g_nbuf(void) {
  * auto-launcher armed it: it is sent before the game starts and waits for whenever the player launches it) */
 int m2inj_wait_launch_s = WAIT_LAUNCH_S;
 #ifdef ANY_GAME
+/* the bytes of reg_shared in the game: the small layout leaves out its h2 tail, and reading past the image fails */
+#define REG_RD_BYTES (g_any.reg_bytes ? (size_t)g_any.reg_bytes : sizeof(struct reg_shared))
+#else
+#define REG_RD_BYTES sizeof(struct reg_shared)
+#endif
+#ifdef ANY_GAME
 #define WAIT_REG_S 600 /* any game: some show their display only after long intros (PPSA01603: past 90 s) */
 #else
 #define WAIT_REG_S 90
@@ -448,12 +454,7 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
 #ifdef NO_LATE_ALLOC
     s.late_done = 1; /* control build: hook2 only logs the game's requests, it allocates nothing of ours */
 #endif
-#ifdef ANY_GAME
-    const size_t s_bytes = g_any.reg_bytes ? g_any.reg_bytes : sizeof(s); /* the small layout: without the h2 tail */
-#else
-    const size_t s_bytes = sizeof(s);
-#endif
-    if (wr(pid, data, &s, s_bytes) != 0 || wr(pid, cave, blob, reghook_blob_len) != 0) {
+    if (wr(pid, data, &s, REG_RD_BYTES) != 0 || wr(pid, cave, blob, reghook_blob_len) != 0) {
         g_why = "writing the hook into the game failed";
         return 0;
     }
@@ -551,7 +552,7 @@ int main(void) {
             out("the game process ended before registering\nm2inj: done\n");
             return 1;
         }
-        rd(hooked, data, &s, sizeof(s));
+        rd(hooked, data, &s, REG_RD_BYTES);
         if (s.seen_calls > 0)
             break;
 #ifdef ANY_GAME
@@ -579,7 +580,7 @@ int main(void) {
      * afterwards on the game's thread. The first poll can catch it mid-flight (alloc fields still zero, count 0),
      * so wait for the hook to finish before reading the result. */
     for (int i = 0; i < 15000 / POLL_MS; i++) {
-        rd(hooked, data, &s, sizeof(s));
+        rd(hooked, data, &s, REG_RD_BYTES);
         /* done: our buffers were registered, or the combined call ran and failed (expand_count), or the allocation
          * failed and the hook appends none (it clears want_expand before alloc_done) - not a 15 s wait for those */
         if (s.seen_calls > 0 && s.alloc_done && (s.expanded || s.expand_count > 0 || !s.want_expand))
@@ -590,7 +591,7 @@ int main(void) {
         if (i % (8000 / POLL_MS) == (8000 / POLL_MS) - 1)
             out("...hooked pid %d, waiting for the registration to finish (%ds)\n", hooked, (i + 1) * POLL_MS / 1000);
     }
-    rd(hooked, data, &s, sizeof(s));
+    rd(hooked, data, &s, REG_RD_BYTES);
     out("seen_calls %lu\n", (unsigned long)s.seen_calls);
     if (s.seen_calls == 0) {
         out("the game did not call RegisterBuffers2 within the window (or it registered before we hooked). The hook is\n");

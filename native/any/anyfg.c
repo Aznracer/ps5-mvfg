@@ -590,7 +590,7 @@ int main(void) {
         struct reg_shared rs;
         const uintptr_t base = (uintptr_t)kernel_dynlib_mapbase_addr(pid, 0);
         memset(&rs, 0, sizeof(rs));
-        if (!base || mdbg_copyout(pid, (intptr_t)(base + g_any.data_reg), &rs, sizeof(rs)) != 0 || !rs.expanded) {
+        if (!base || mdbg_copyout(pid, (intptr_t)(base + g_any.data_reg), &rs, g_any.reg_bytes) != 0 || !rs.expanded) {
             out("anyfg: the game did not take our display buffers: no frame generation. Report: %s\n", LOG_PATH);
             return 1;
         }

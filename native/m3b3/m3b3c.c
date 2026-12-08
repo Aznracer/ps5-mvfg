@@ -639,7 +639,12 @@ dyn_done:
      * searchEnd = dms, after the game's 6.2 GiB block exists. */
     {
         struct reg_shared rs;
-        if (rd(pid, base + VA_REG_DATA, &rs, sizeof(rs)) == 0 && rs.magic == REG_MAGIC) {
+        #ifdef ANY_GAME
+        const size_t rs_bytes = g_any.reg_bytes ? (size_t)g_any.reg_bytes : sizeof(rs); /* the small layout */
+#else
+        const size_t rs_bytes = sizeof(rs);
+#endif
+        if (rd(pid, base + VA_REG_DATA, &rs, rs_bytes) == 0 && rs.magic == REG_MAGIC) {
             s.dms = (uint64_t)rs.dms;
             if (rs.mod_region != 0 && rs.mod_region_bytes >= total_size) {
                 s.alloc_pre = rs.mod_region;
