@@ -35,6 +35,9 @@
 #include "resvhook_blob.h"
 #include "any_cfg.h"
 #include "cfghook_blob.h"
+#include "alloc_shared.h"
+/* the packed data layout: up to alloc_shared's end, 256-aligned */
+#define ANY_DATA_PACKED ((0x2000 + sizeof(struct alloc_shared) + 0xff) & ~(size_t)0xff)
 #include <signal.h>
 #include <pthread.h>
 
@@ -372,9 +375,15 @@ static int load_game(const char *title, struct any_game *g) {
         g->cave_reg = (zs + 0x40 + 0xf) & ~(uintptr_t)0xf;
     g->cave_thread = g->cave_reg + 0x1000;
     g->data_reg = (g->data_end - 0x3000) & ~(uintptr_t)0xfff; /* reg_shared: 2 pages, alloc_shared: 1 */
+    if (g->data_reg < g->data_end - g->data_zeros + 0x100)
+        /* less than 3 whole pages free: packed, 256-aligned (reg_shared, the reservation and 120 Hz records at +0x1800
+         * and +0x1900, alloc_shared at +0x2000) */
+        g->data_reg = (g->data_end - ANY_DATA_PACKED) & ~(uintptr_t)0xff;
     g->data_alloc = g->data_reg + 0x2000;
     return 0;
 }
+_Static_assert(sizeof(struct reg_shared) <= 0x1800, "reg_shared must end before the reservation record");
+_Static_assert(sizeof(struct any_resv) <= 0x100 && sizeof(struct any_cfg) <= 0x700, "the records at +0x1800 / +0x1900");
 static const char *check_game(const struct any_game *g) {
     if (!g->reg2_plt || !g->reg2_got)
         return "its display registration (sceVideoOutRegisterBuffers2) was not learned";
@@ -383,7 +392,7 @@ static const char *check_game(const struct any_game *g) {
     if (g->cave_thread + 0x1000 > g->text_end)
         return "not enough free code space at the end of its code (8 KiB needed)";
     if (g->data_reg < g->data_end - g->data_zeros + 0x100)
-        return "not enough free data space at the end of its memory (12 KiB needed)";
+        return "not enough free data space at the end of its memory (9 KiB needed)";
     return NULL;
 }
 static void list_games(void) {
@@ -493,10 +502,12 @@ int main(void) {
                 if (mdbg_copyout(pid, (intptr_t)(base + g_any.cave_reg + pg * 0x1000), b, 0x1000) == 0)
                     for (int k = 0; k < 0x1000; k++)
                         busy |= b[k];
-            for (int pg = 0; pg < 3; pg++)
-                if (mdbg_copyout(pid, (intptr_t)(base + g_any.data_reg + pg * 0x1000), b, 0x1000) == 0)
-                    for (int k = 0; k < 0x1000; k++)
+            for (uintptr_t at = g_any.data_reg; at < g_any.data_end; at += 0x1000) {
+                const size_t n = g_any.data_end - at < 0x1000 ? (size_t)(g_any.data_end - at) : 0x1000;
+                if (mdbg_copyout(pid, (intptr_t)(base + at), b, n) == 0)
+                    for (size_t k = 0; k < n; k++)
                         busy |= b[k];
+            }
         }
         if (busy) {
             out("our code or data space in %s is not empty (another mod?): nothing done\n", title);
