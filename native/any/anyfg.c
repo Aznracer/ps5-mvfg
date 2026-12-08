@@ -157,6 +157,65 @@ static int set_ptr(pid_t pid, uintptr_t at, uint64_t v) {
 #endif
 /* the reservation: hook the game's AllocateMainDirectMemory the moment the game is linked, before its first big
  * request. 0 = in (or nothing to do), -1 = could not. */
+/* 120 Hz needs the title to declare high frame rates (param.json attribute3 0x80040; sceVideoOutConfigureOutput answers
+ * 0x80290016 without it). The kernel keeps the attributes with the process (anyattr, 13.60: attribute3 0x3c past the
+ * title id in struct proc); set the two bits there right at launch, before the game opens its video output. The value
+ * found there must equal the game's own param.json attribute3, or nothing is written. */
+static void set_hfr(pid_t pid, const char *title) {
+    if (access("/data/ps5-fg/switches/any-60hz", F_OK) == 0)
+        return;
+    static const char *const fmt[] = {"/system_ex/app/%s/sce_sys/param.json", "/user/app/%s/sce_sys/param.json"};
+    static char js[65536];
+    long long a3 = -1;
+    for (unsigned i = 0; i < sizeof(fmt) / sizeof(fmt[0]) && a3 < 0; i++) {
+        char path[128];
+        snprintf(path, sizeof(path), fmt[i], title);
+        FILE *f = fopen(path, "rb");
+        if (!f)
+            continue;
+        const size_t n = fread(js, 1, sizeof(js) - 1, f);
+        fclose(f);
+        js[n] = 0;
+        const char *q = strstr(js, "\"attribute3\"");
+        if (!q) {
+            a3 = 0;
+            break;
+        }
+        q += 12;
+        while (*q == ' ' || *q == ':' || *q == '\t' || *q == '\n' || *q == '\r')
+            q++;
+        a3 = strtoll(q, NULL, 0);
+    }
+    if (a3 < 0) {
+        out("120 Hz: %s's param.json not found: its attributes left alone\n", title);
+        return;
+    }
+    if (((uint32_t)a3 & 0x80040u) == 0x80040u)
+        return; /* declared already */
+    const intptr_t proc = kernel_get_proc(pid);
+    static uint8_t pb[0x1000];
+    if (!proc || kernel_copyout(proc, pb, sizeof(pb)) != 0) {
+        out("120 Hz: the game's process record cannot be read: its attributes left alone\n");
+        return;
+    }
+    const size_t tl = strlen(title);
+    for (size_t i = 0x100; i + 0x40 <= sizeof(pb); i++)
+        if (memcmp(pb + i, title, tl) == 0) {
+            uint32_t v;
+            memcpy(&v, pb + i + 0x3c, 4);
+            if (v != (uint32_t)a3) {
+                out("120 Hz: attribute3 not where expected (%#x, param.json %#x): left alone\n", (unsigned)v, (unsigned)a3);
+                return;
+            }
+            const uint32_t nv = v | 0x80040u;
+            kernel_setint(proc + (intptr_t)(i + 0x3c), nv);
+            out("120 Hz: %s declared high frame rate for this run (attribute3 %#x -> %#x, read back %#x)\n", title,
+                (unsigned)v, (unsigned)nv, (unsigned)kernel_getint(proc + (intptr_t)(i + 0x3c)));
+            return;
+        }
+    out("120 Hz: the title id is not in the game's process record: its attributes left alone\n");
+}
+
 static int install_resv(pid_t pid) {
     if (!g_any.allocmain_got) {
         out("no reservation: this game's AllocateMainDirectMemory was not learned (LSFG may lack memory)\n");
@@ -411,6 +470,7 @@ int main(void) {
     out("%s launched (pid %d): registration PLT +%#lx GOT +%#lx; our code at +%#lx, data at +%#lx\n", title, (int)pid,
         (unsigned long)g_any.reg2_plt, (unsigned long)g_any.reg2_got, (unsigned long)g_any.cave_reg,
         (unsigned long)g_any.data_reg);
+    set_hfr(pid, title);
     /* the code and data space must still be zero (nothing else of anyone's there) */
     {
         uintptr_t base = 0;
