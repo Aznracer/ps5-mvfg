@@ -229,6 +229,49 @@ static void set_hfr(pid_t pid, const char *title) {
     out("120 Hz: the title id is not in the game's process record: its attributes left alone\n");
 }
 
+/* Games that plan their memory to the last MiB (Ghost of Yotei: 13792 of 13794 MiB, anymem3) leave nothing for frame
+ * generation (~1.45 GiB: our display buffers, the module, LSFG's pool). Their largest pool is made smaller before the
+ * game allocates it: its size, an immediate in the game's code, is rewritten at each place it is used (the allocation
+ * and the getters the pool's owner reads it back from; anyscan). Every place must hold the expected value first, or
+ * nothing is written (another version of the game). The pool takes the cut, the game streams a little less at once. */
+struct any_shrink {
+    const char *title;
+    uint64_t from, by;
+    uint32_t at[8];
+};
+static const struct any_shrink SHRINK[] = {
+    /* Ghost of Yotei 4696 MiB pool -> 3096 MiB: the allocation (+0x15af9a3) and four getters */
+    {"PPSA26344", UINT64_C(0x125800000), UINT64_C(0x64000000), {0x94048b, 0x9404fc, 0x94052b, 0x94059c, 0x15af9a3}},
+};
+static void shrink_pool(pid_t pid, const char *title) {
+    for (size_t k = 0; k < sizeof(SHRINK) / sizeof(SHRINK[0]); k++) {
+        const struct any_shrink *z = &SHRINK[k];
+        if (strcmp(z->title, title) != 0)
+            continue;
+        uintptr_t base = 0;
+        for (int tries = 0; tries < 2000 && !(base = (uintptr_t)kernel_dynlib_mapbase_addr(pid, 0)); tries++)
+            sleep_ms(1);
+        int n = 0, bad = 0;
+        for (int i = 0; i < 8 && z->at[i]; i++, n++) {
+            uint64_t v = 0;
+            if (!base || rdp(pid, base + z->at[i], &v, 8) != 0 || v != z->from)
+                bad++;
+        }
+        if (bad) {
+            out("memory: %s's pool size not where expected (%d of %d places): left alone, frame generation may not fit\n",
+                title, bad, n);
+            return;
+        }
+        const uint64_t to = z->from - z->by;
+        int ok = 0;
+        for (int i = 0; i < n; i++)
+            ok += wrp(pid, base + z->at[i], &to, 8) == 0;
+        out("memory: %s's largest pool %lu -> %lu MiB for frame generation (%d of %d places)\n", title,
+            (unsigned long)(z->from >> 20), (unsigned long)(to >> 20), ok, n);
+        return;
+    }
+}
+
 static int install_resv(pid_t pid) {
     if (!g_any.allocmain_got) {
         out("no reservation: this game's AllocateMainDirectMemory was not learned (LSFG may lack memory)\n");
@@ -489,6 +532,7 @@ int main(void) {
         (unsigned long)g_any.reg2_plt, (unsigned long)g_any.reg2_got, (unsigned long)g_any.cave_reg,
         (unsigned long)g_any.data_reg);
     set_hfr(pid, title);
+    shrink_pool(pid, title);
     /* the code and data space must still be zero (nothing else of anyone's there) */
     {
         uintptr_t base = 0;
