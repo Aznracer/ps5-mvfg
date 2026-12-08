@@ -1217,7 +1217,11 @@ static void poll_live_switches(void)
     /* any game (native/any): one generated frame per real one (60 -> 120 on a 120 Hz output, 30 -> 60 at 60 Hz);
      * /data/ps5-fg/switches/any-off shows the game's own frames */
     if (any_game())
-        want = sw_on("/data/ps5-fg/switches/any-off") ? 0 : 1;
+    {
+        /* 120 Hz output: 40 -> 120 (two generated frames, the game held at 40); /data/ps5-fg/switches/any-gens1: 60 -> 120 */
+        const double ohz = g_vblank_ticks ? (double)g_tsc_hz / (double)g_vblank_ticks : 0.0;
+        want = sw_on("/data/ps5-fg/switches/any-off") ? 0 : (ohz > 100.0 && !sw_on("/data/ps5-fg/switches/any-gens1")) ? 2 : 1;
+    }
     /* the frame-rate lock at once, and the game's frame rate read again (a change retimes the limiter) */
     live_step();
     {

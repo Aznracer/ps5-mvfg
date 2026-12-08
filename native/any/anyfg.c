@@ -210,9 +210,19 @@ static void install_cfg(pid_t pid) {
     }
     const uintptr_t base = (uintptr_t)kernel_dynlib_mapbase_addr(pid, 0);
     uint64_t cur = 0;
-    if (!base || rdp(pid, base + g_any.configout_got, &cur, 8) != 0 || !cur || (cur >= base && cur < base + g_any.image_end)) {
-        out("120 Hz: the game's ConfigureOutput slot is not linked (%#lx): not hooked\n", (unsigned long)cur);
+    if (!base || rdp(pid, base + g_any.configout_got, &cur, 8) != 0 || !cur) {
+        out("120 Hz: the game's ConfigureOutput slot cannot be read: not hooked\n");
         return;
+    }
+    if (cur >= base && cur < base + g_any.image_end) {
+        /* still lazy (bound at its first call): our hook calls the library function itself, the slot stays ours */
+        uint32_t h = 0;
+        cur = kernel_dynlib_handle(pid, "libSceVideoOut.sprx", &h) == 0
+                  ? (uint64_t)kernel_dynlib_dlsym(pid, h, "sceVideoOutConfigureOutput") : 0;
+        if (!cur) {
+            out("120 Hz: ConfigureOutput not found in libSceVideoOut: not hooked\n");
+            return;
+        }
     }
     struct any_cfg c;
     memset(&c, 0, sizeof(c));
