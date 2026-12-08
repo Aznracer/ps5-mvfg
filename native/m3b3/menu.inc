@@ -1134,7 +1134,7 @@ static void menu_write_switches(void)
     const int mode = g_ival[IT_MODE];
     if (any_game())
     {
-        /* any game: 40 -> 120 and 60 -> 120 switch live; 30 -> 60 (no 120 Hz output) from the next launch */
+        /* any game: all three live; 30 -> 60 also leaves the output at 60 Hz from the next launch */
         if (mode != MODE_OTHER)
         {
             flag_set("any-off", mode == MODE_OFF || mode == MODE_UNLOCKED);
