@@ -140,7 +140,7 @@ int main(void) {
     if (!buf || sysctl(mib, 4, buf, &sz, NULL, 0) != 0)
         return 1;
     int found = 0;
-    for (char *p = buf; p < buf + sz;) {
+    for (char *p = buf; p + sizeof(int) <= buf + sz;) {
         struct kinfo_proc *ki = (struct kinfo_proc *)p;
         if (ki->ki_structsize <= 0)
             break;
@@ -149,10 +149,17 @@ int main(void) {
         memset(&ai, 0, sizeof(ai));
         if (sceKernelGetAppInfo(ki->ki_pid, &ai) != 0)
             continue;
-        char t[11];
-        memcpy(t, ai.title_id, 10);
-        t[10] = 0;
-        if (strncmp(t, "PPSA", 4) != 0 && strncmp(t, "CUSA", 4) != 0)
+        if (strstr(ki->ki_comm, "eboot") == NULL)
+            continue;
+        /* the title id's place in the app info differs from the PS4 layout: find it */
+        char t[11] = {0};
+        const char *a = (const char *)&ai;
+        for (size_t o = 0; o + 9 <= sizeof(ai); o++)
+            if ((memcmp(a + o, "PPSA", 4) == 0 || memcmp(a + o, "CUSA", 4) == 0) && a[o + 4] >= '0' && a[o + 4] <= '9') {
+                memcpy(t, a + o, 9);
+                break;
+            }
+        if (!t[0])
             continue;
         if (strcmp(t, "PPSA38500") == 0) /* the launcher, not a game */
             continue;
