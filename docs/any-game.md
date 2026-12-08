@@ -7,7 +7,7 @@ in-game module into it. It is a work in progress: tested on a PS5 Pro, firmware 
 | Game | Title ID | State |
 |---|---|---|
 | Tokyo Xtreme Racer | PPSA32236 | Works: 40 → 120 and 60 → 120, HDR, 120 Hz, the stats overlay |
-| Hogwarts Legacy | PPSA01603 | Works with **anti-lag off** for it; **30 → 60** by default (the game swings between 30 and 60). Frame generation loads 60 s after its display starts (earlier, it closed now and then). Ghost fix experimental |
+| Hogwarts Legacy | PPSA01603 | Works with **anti-lag off** for it; **30 → 60** by default (the game swings between 30 and 60). Frame generation loads 60 s after its display starts (earlier, it closed now and then), without the 1.25 GiB pool (its own menu closed the game). Ghosting in fast camera turns: at 30 real fps LSFG cannot follow the motion and blends the frames - the ghost fix, `flow100` and LSFG's quality shaders did not change that |
 | Ghost of Yōtei | PPSA26344 | Refused: it plans all of its memory (13792 of 13794 MiB), so frame generation cannot fit |
 
 Only **LSFG** works outside GTA VI. MOTION and FSR3 need the game's motion vectors and depth, which are only read
@@ -85,7 +85,7 @@ On macOS use `/usr/bin/nc` (a Homebrew `nc` can fail with "No route to host").
 | Row | Values | Notes |
 |---|---|---|
 | Mode | AUTO, 40→120, 60→120, 30→60, OFF | AUTO measures the game's own frame rate a few seconds in and picks: 55+ fps 60→120, 36+ 40→120, below 30→60 (it only steps down after that; the row's help says what it picked). 30→60 holds the game at 30 for a steady 60 (the TV goes to 60 Hz from the next launch of that game) |
-| Ghost fix | OFF, ON, DEBUG | Puts the real frame back where LSFG smears a subject the camera keeps still (a third-person character's head). DEBUG tints what it replaces in magenta. Experimental |
+| Ghost fix | OFF, ON, DEBUG | Puts the real frame back where LSFG smears a subject the camera keeps still, or blends two frames at an edge. DEBUG tints what it replaces (magenta, cyan). Experimental: it does not fix the ghosting of fast camera turns at 30 real fps. From DEBUG, left is ON (right wraps to OFF) |
 | Sharpness | OFF ... HIGH | Costs GPU time: off for a heavy game |
 | Color & contrast | OFF ... CINEMA | |
 | Anti-Lag | OFF, ON | Off by default. Hogwarts Legacy closes with it on |
@@ -104,11 +104,13 @@ python3 fg_switch.py $ps5ip show <name>
 | Switch | What it does |
 |---|---|
 | `ghostfix-<title ID>` | The ghost fix (live): where the two real frames agree and LSFG's frame does not - a third-person character the camera keeps in place - the real pixel is put back |
-| `ghostfix-debug-<title ID>` | Tints in magenta what the ghost fix replaces (live) |
+| `ghostfix-debug-<title ID>` | Tints what the ghost fix replaces (live): magenta where the real frames agree, cyan a blend at a moving edge |
+| `ghostfix-view-<title ID>` | Shows the ghost fix's test in the generated frames instead of the game (diagnostic) |
+| `nopool-<title ID>` | No 1.25 GiB pool for frame generation: LSFG's memory mapped as it is needed. For a game that runs short of memory (on for Hogwarts Legacy by its profile) |
 | `antilag-<title ID>` | Anti-lag for that game (the menu's row) |
 | `any-off-<title ID>`, `any-40-<title ID>`, `any-gens1-<title ID>`, `any-60hz-<title ID>` | The Mode row: off, 40-120, 60-120, 30-60; none of them: AUTO |
 | `rcas-low/-med/-high-<title ID>`, `color-subtle/-vivid/-cinema-<title ID>` | Sharpness and Color & contrast for that game |
-| `flow75`, `flow100` | LSFG's motion detection at 75 % / full resolution (read at start, shared). Needs more memory: Hogwarts Legacy closes with `flow100` |
+| `flow75`, `flow100` | LSFG's motion detection at 75 % / full resolution (read at start, shared). Needs more memory and GPU time |
 
 The Web File Manager deletes in the background: give it a second before checking.
 
