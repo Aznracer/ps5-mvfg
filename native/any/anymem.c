@@ -31,7 +31,7 @@
 #include "memhook_blob.h"
 
 #define AUTHID_DEBUGGER UINT64_C(0x4800000000010003)
-#define WATCH_S 75
+#define WATCH_S 180
 
 static FILE *g_log;
 static void out(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
