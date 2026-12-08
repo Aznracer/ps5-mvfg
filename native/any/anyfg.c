@@ -537,6 +537,16 @@ int main(void) {
             title);
         return 1;
     }
+    /* a crash record, error, chain log or step marker of an earlier run must not be read as this run's */
+    {
+        static const char *const stale[] = {"ps5-lsfg-crash.txt", "ps5-lsfg-crash-raw.txt", "ps5-lsfg-err.txt",
+                                            "ps5-chain.txt", "ps5-lsfg-step.txt", "ps5-hang.txt"};
+        for (size_t i = 0; i < sizeof(stale) / sizeof(stale[0]); i++) {
+            char p[96];
+            snprintf(p, sizeof(p), "/data/ps5-fg/logs/%s", stale[i]);
+            (void)unlink(p);
+        }
+    }
     out("now launch the game (waiting up to 2 minutes)\n");
     pid_t pid = 0;
     for (int i = 0; i < 120000 / 20 && (pid = find_learned(title)) <= 0; i++)
