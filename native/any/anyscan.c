@@ -148,10 +148,10 @@ int main(void) {
     unsigned long text_end = 0;
     FILE *f = fopen(path, "r");
     if (f) {
-        char k[64];
+        char line[160], k[64];
         unsigned long v;
-        while (fscanf(f, "%63s %lx", k, &v) == 2)
-            if (!strcmp(k, "text_end"))
+        while (fgets(line, sizeof(line), f))
+            if (sscanf(line, "%63[^=]=%lx", k, &v) == 2 && !strcmp(k, "text_end"))
                 text_end = v;
         fclose(f);
     }
