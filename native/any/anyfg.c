@@ -33,6 +33,8 @@
 #include "reg_shared.h"
 #include "any_resv.h"
 #include "resvhook_blob.h"
+#include "any_cfg.h"
+#include "cfghook_blob.h"
 #include <signal.h>
 
 struct any_game g_any;
@@ -199,6 +201,53 @@ static int install_resv(pid_t pid) {
     return 0;
 }
 
+/* the game's own ConfigureOutput: logged, and 120 Hz asked right after its first call (unless /data/ps5-fg/switches/
+ * any-60hz). Installed with the reservation, at link time. */
+static void install_cfg(pid_t pid) {
+    if (!g_any.configout_got) {
+        out("120 Hz: this game's ConfigureOutput was not learned - only the module's own request\n");
+        return;
+    }
+    const uintptr_t base = (uintptr_t)kernel_dynlib_mapbase_addr(pid, 0);
+    uint64_t cur = 0;
+    if (!base || rdp(pid, base + g_any.configout_got, &cur, 8) != 0 || !cur || (cur >= base && cur < base + g_any.image_end)) {
+        out("120 Hz: the game's ConfigureOutput slot is not linked (%#lx): not hooked\n", (unsigned long)cur);
+        return;
+    }
+    struct any_cfg c;
+    memset(&c, 0, sizeof(c));
+    c.magic = 1;
+    struct stat st;
+    c.want120 = stat("/data/ps5-fg/switches/any-60hz", &st) != 0;
+    const uintptr_t at = base + g_any.data_reg + 0x1900, code = base + g_any.cave_thread + 0xd00;
+    uint8_t blob[512];
+    memcpy(blob, cfghook_blob, cfghook_blob_len);
+    const uint64_t pv[2] = {at, cur}, ph[2] = {ANY_CFG_DATA_PH, ANY_CFG_ORIG_PH};
+    for (unsigned i = 0; i + 8 <= cfghook_blob_len; i++)
+        for (int q = 0; q < 2; q++)
+            if (!memcmp(blob + i, &ph[q], 8))
+                memcpy(blob + i, &pv[q], 8);
+    if (wrp(pid, at, &c, sizeof(c)) != 0 || wrp(pid, code, blob, cfghook_blob_len) != 0 ||
+        set_ptr(pid, base + g_any.configout_got, code) != 0) {
+        out("120 Hz: writing the ConfigureOutput hook failed\n");
+        return;
+    }
+    g_any.cfg_at = at;
+    out("120 Hz: the game's ConfigureOutput hooked (%s)\n", c.want120 ? "120 Hz asked after its first call" : "log only");
+}
+static void report_cfg(pid_t pid) {
+    if (!g_any.cfg_at)
+        return;
+    struct any_cfg c;
+    memset(&c, 0, sizeof(c));
+    (void)rdp(pid, g_any.cfg_at, &c, sizeof(c));
+    out("120 Hz: the game called ConfigureOutput %lu time(s); first (handle %#lx, request %lu, %#lx, %#lx, %#lx) rc %#lx, "
+        "last request %lu rc %#lx; our request 15 after it: %s rc %#lx\n",
+        (unsigned long)c.calls, (unsigned long)c.a, (unsigned long)c.b, (unsigned long)c.c, (unsigned long)c.d,
+        (unsigned long)c.e, (unsigned long)(uint64_t)c.rc, (unsigned long)c.last_b, (unsigned long)(uint64_t)c.last_rc,
+        c.done15 ? "made" : "not made", (unsigned long)(uint64_t)c.rc15);
+}
+
 /* ---- the learned games ---- */
 #define MAX_GAMES 32
 static char g_titles[MAX_GAMES][10];
@@ -228,6 +277,7 @@ static int load_game(const char *title, struct any_game *g) {
             {"submitdcb_got", offsetof(struct any_game, submitdcb_got)},
             {"padstate_got", offsetof(struct any_game, pad_got)},
             {"allocmain_got", offsetof(struct any_game, allocmain_got)},
+            {"configout_got", offsetof(struct any_game, configout_got)},
             {"cave_zeros", offsetof(struct any_game, cave_zeros)},
             {"data_end", offsetof(struct any_game, data_end)},
             {"data_zeros", offsetof(struct any_game, data_zeros)}};
@@ -374,6 +424,7 @@ int main(void) {
         }
     }
     (void)install_resv(pid);
+    install_cfg(pid);
     m2inj_wait_launch_s = 30;
     const int r = m2inj_main();
     if (r != 0) {
@@ -398,9 +449,11 @@ int main(void) {
             (unsigned long)(rv.len >> 20), (unsigned long)rv.phys, (unsigned long)rv.type, (unsigned long)rv.calls,
             rv.released ? "given back at registration" : "not given back");
     }
+    report_cfg(pid);
     out("waiting %d s, then loading frame generation into %s\n", ANY_WAIT_S, title);
     sleep_ms(ANY_WAIT_S * 1000L);
     const int m = m3b3c_main();
+    report_cfg(pid);
     out("anyfg: done (module %d: %s). Report: %s; the module's own logs: /data/ps5-fg/logs/ps5-worker.txt\n", m,
         m == 0 ? "loaded" : "NOT loaded", LOG_PATH);
     return m;

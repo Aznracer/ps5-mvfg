@@ -1382,7 +1382,11 @@ static void mvfg_poll(void)
                             : "none recorded: the buffer test decides");
         }
         /* /data/ps5-fg/switches/hdr or ps5-fg-sdr: forced either way, the veto included */
-        const int forced = sw_on("/data/ps5-fg/switches/hdr") ? 1 : (sw_on("/data/ps5-fg/switches/sdr") ? 0 : -1);
+        int forced = sw_on("/data/ps5-fg/switches/hdr") ? 1 : (sw_on("/data/ps5-fg/switches/sdr") ? 0 : -1);
+        /* any game (native/any): the registered format decides (0x81.. = 10-bit) - the buffer test is tuned to GTA VI's
+         * picture and called Tokyo Xtreme Racer's HDR frames 8-bit (green LSFG frames) */
+        if (forced < 0 && any_game() && (reg == 0 || reg == 1))
+            forced = reg;
         /* (review of #42) kept while a registration is being recorded (reg -2): clearing it first let frame generation
          * run for one poll in the middle of a registration of a format the passes cannot read */
         if (reg != -2)

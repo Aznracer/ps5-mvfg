@@ -10,6 +10,8 @@ struct any_game {
     uintptr_t submitdcb_got;              /* sceAgcDriverSubmitDcb */
     uintptr_t pad_got;                    /* scePadReadState (or scePadRead) */
     uintptr_t allocmain_got;              /* sceKernelAllocateMainDirectMemory (the reservation's hook) */
+    uintptr_t configout_got;              /* sceVideoOutConfigureOutput (the 120 Hz request's hook) */
+    uintptr_t cfg_at;                     /* absolute: struct any_cfg in the game, 0 = none */
     uintptr_t resv_at;                    /* absolute: struct any_resv in the game, 0 = no reservation */
     uintptr_t cave_zeros, data_end, data_zeros;
     /* chosen by the loader */
