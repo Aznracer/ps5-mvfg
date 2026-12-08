@@ -258,9 +258,10 @@ int main(void) {
     }
     const char *const names[3] = {"sceKernelAllocateDirectMemory", "sceKernelAllocateMainDirectMemory",
                                   "sceKernelAvailableDirectMemorySize"};
-    const uintptr_t data = base + ((g_data_end - 0x3000) & ~0xffful);
+    /* the log right at the end of the game's zero tail (256-aligned: a small tail, Ghost of Yotei's 10.5 KiB, fits) */
+    const uintptr_t data = base + ((g_data_end - sizeof(struct memhook_shared)) & ~0xfful);
     const uintptr_t cave = base + (((g_text_end - g_cave_zeros) + 0x40 + 0xfff) & ~0xffful);
-    if (cave + 0x1000 > base + g_text_end || data < base + g_data_end - g_data_zeros) {
+    if (cave + 0x1000 > base + g_text_end || data < base + g_data_end - g_data_zeros + 0x40) {
         out("no room for the logging hooks in %s\n", title);
         return 1;
     }
@@ -269,7 +270,7 @@ int main(void) {
     sh.magic = MEMHOOK_MAGIC;
     _Static_assert(sizeof(struct memhook_shared) <= 0x3000, "fits the data space");
     {
-        static uint8_t z[0x3000];
+        static uint8_t z[sizeof(struct memhook_shared)];
         if (rd(pid, data, z, sizeof(z)) == 0)
             for (size_t i = 0; i < sizeof(z); i++)
                 if (z[i]) {
