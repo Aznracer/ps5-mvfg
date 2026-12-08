@@ -298,7 +298,7 @@ static int install_resv(pid_t pid) {
     r.len = ANY_RESV_BYTES;
     r.rc = -111;
     r.trigger = UINT64_C(0x100000000); /* the game's first request of 4 GiB or more: its "take everything" */
-    const uintptr_t at = base + g_any.data_reg + 0x1800, code = base + g_any.cave_thread + 0xc00;
+    const uintptr_t at = base + g_any.data_reg + g_any.resv_off, code = base + g_any.cave_thread + 0xc00;
     uint8_t blob[512];
     memcpy(blob, resvhook_blob, resvhook_blob_len);
     const uint64_t pv[2] = {at, cur}, ph[2] = {ANY_RESV_DATA_PH, ANY_RESV_ORIG_PH};
@@ -344,7 +344,7 @@ static void install_cfg(pid_t pid) {
     memset(&c, 0, sizeof(c));
     c.magic = 1;
     c.want120 = any_want120();
-    const uintptr_t at = base + g_any.data_reg + 0x1900, code = base + g_any.cave_thread + 0xd00;
+    const uintptr_t at = base + g_any.data_reg + g_any.cfg_off, code = base + g_any.cave_thread + 0xd00;
     uint8_t blob[512];
     memcpy(blob, cfghook_blob, cfghook_blob_len);
     const uint64_t pv[2] = {at, cur}, ph[2] = {ANY_CFG_DATA_PH, ANY_CFG_ORIG_PH};
@@ -418,15 +418,26 @@ static int load_game(const char *title, struct any_game *g) {
         g->cave_reg = (zs + 0x40 + 0xf) & ~(uintptr_t)0xf;
     g->cave_thread = g->cave_reg + 0x1000;
     g->data_reg = (g->data_end - 0x3000) & ~(uintptr_t)0xfff; /* reg_shared: 2 pages, alloc_shared: 1 */
+    g->resv_off = 0x1800, g->cfg_off = 0x1900;
+    uintptr_t alloc_off = 0x2000;
+    g->reg_bytes = sizeof(struct reg_shared);
     if (g->data_reg < g->data_end - g->data_zeros + 0x100)
         /* less than 3 whole pages free: packed, 256-aligned (reg_shared, the reservation and 120 Hz records at +0x1800
          * and +0x1900, alloc_shared at +0x2000) */
         g->data_reg = (g->data_end - ANY_DATA_PACKED) & ~(uintptr_t)0xff;
-    g->data_alloc = g->data_reg + 0x2000;
+    if (g->data_reg < g->data_end - g->data_zeros + 0x100) {
+        /* less still (PPSA01603: 6.4 KiB): reg_shared without its GTA VI-only tail (h2: the 13.00 second allocator's
+         * log, never written in any game), the records and alloc_shared right after it */
+        const uintptr_t core = (offsetof(struct reg_shared, h2) + 0x7f) & ~(uintptr_t)0x7f;
+        g->resv_off = core, g->cfg_off = core + 0x80, alloc_off = core + 0x100;
+        g->reg_bytes = offsetof(struct reg_shared, h2);
+        g->data_reg = (g->data_end - ((alloc_off + sizeof(struct alloc_shared) + 0xff) & ~(uintptr_t)0xff)) & ~(uintptr_t)0xff;
+    }
+    g->data_alloc = g->data_reg + alloc_off;
     return 0;
 }
 _Static_assert(sizeof(struct reg_shared) <= 0x1800, "reg_shared must end before the reservation record");
-_Static_assert(sizeof(struct any_resv) <= 0x100 && sizeof(struct any_cfg) <= 0x700, "the records at +0x1800 / +0x1900");
+_Static_assert(sizeof(struct any_resv) <= 0x80 && sizeof(struct any_cfg) <= 0x80, "the records (0x80 apart in the small layout)");
 /* games frame generation cannot fit in, and why (tested) */
 static const char *refused(const char *title) {
     if (!strcmp(title, "PPSA26344")) /* Ghost of Yotei, 2026-12-07 */
@@ -444,7 +455,7 @@ static const char *check_game(const struct any_game *g) {
     if (g->cave_thread + 0x1000 > g->text_end)
         return "not enough free code space at the end of its code (8 KiB needed)";
     if (g->data_reg < g->data_end - g->data_zeros + 0x100)
-        return "not enough free data space at the end of its memory (9 KiB needed)";
+        return "not enough free data space at the end of its memory (3 KiB needed)";
     return NULL;
 }
 static void list_games(void) {

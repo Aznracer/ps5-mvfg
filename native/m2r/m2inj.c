@@ -444,7 +444,12 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
 #ifdef NO_LATE_ALLOC
     s.late_done = 1; /* control build: hook2 only logs the game's requests, it allocates nothing of ours */
 #endif
-    if (wr(pid, data, &s, sizeof(s)) != 0 || wr(pid, cave, blob, reghook_blob_len) != 0) {
+#ifdef ANY_GAME
+    const size_t s_bytes = g_any.reg_bytes ? g_any.reg_bytes : sizeof(s); /* the small layout: without the h2 tail */
+#else
+    const size_t s_bytes = sizeof(s);
+#endif
+    if (wr(pid, data, &s, s_bytes) != 0 || wr(pid, cave, blob, reghook_blob_len) != 0) {
         g_why = "writing the hook into the game failed";
         return 0;
     }
