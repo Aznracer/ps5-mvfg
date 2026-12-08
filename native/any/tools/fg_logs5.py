@@ -22,7 +22,7 @@ LOGS = "/data/ps5-fg/logs/"  # V0.10 TEST 4+ keeps its logs here
 FILES = [(LOGS + "ps5-worker.txt", 400), (LOGS + "ps5-fg-loader.txt", 60), (LOGS + "ps5-lsfg-run.txt", 60),
          (LOGS + "ps5-lsfg-stdout.txt", 80), (LOGS + "ps5-lsfg-dbg.txt", 40), (LOGS + "ps5-fg-auto.txt", 40),
          (LOGS + "ps5-lsfg-crash.txt", 60), (LOGS + "ps5-hang.txt", 60),
-         (LOGS + "ps5-lsfg-err.txt", 40), (LOGS + "anyfg.txt", 30), (LOGS + "ps5-lsfg-heap.txt", 10),
+         (LOGS + "ps5-lsfg-err.txt", 40), (LOGS + "anyfg.txt", 60), (LOGS + "anyfg-prev.txt", 60), (LOGS + "ps5-fg-anyauto.txt", 30), (LOGS + "ps5-lsfg-heap.txt", 10),
          (LOGS + "ps5-chain.txt", 20), (LOGS + "ps5-lsfg-step.txt", 2), (LOGS + "ps5-lsfg-crash-raw.txt", 40),
          (LOGS + "ps5-fg-upscale.txt", 20), (LOGS + "ps5-lsfg-hdr.txt", 10)]
 

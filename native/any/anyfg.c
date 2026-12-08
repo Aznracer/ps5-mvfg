@@ -809,7 +809,13 @@ static int run_game(pid_t pid, const char *title) {
     report_cfg(pid);
     const int wait_s = g_any.safe ? ANY_WAIT_SAFE_S : prof && prof->wait_s ? prof->wait_s : ANY_WAIT_S;
     out("waiting %d s, then loading frame generation into %s%s\n", wait_s, title, g_any.safe ? " (a safe start)" : "");
-    sleep_ms(wait_s * 1000L);
+    for (int i = 0; i < wait_s; i++) { /* the game may close meanwhile: then no module, and the launcher arms again */
+        if (kill(pid, 0) != 0 || stopped_state(pid) < 0) {
+            out("%s closed %d s after its display registration, before frame generation was loaded\n", title, i);
+            return 1;
+        }
+        sleep_ms(1000);
+    }
     const int m = m3b3c_main();
     report_cfg(pid);
     out("anyfg: done (module %d: %s). Report: %s; the module's own logs: /data/ps5-fg/logs/ps5-worker.txt\n", m,
@@ -851,6 +857,7 @@ int main(void) {
     mkdir("/data/ps5-fg/games", 0777);
     proc_set_name(ANY_PROC_NAME);
     signal(SIGPIPE, SIG_IGN); /* the sender may go at any time */
+    (void)rename(LOG_PATH, "/data/ps5-fg/logs/anyfg-prev.txt"); /* the run before this one, kept */
     const int fd = open(LOG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0777);
     if (fd >= 0)
         close(fd);

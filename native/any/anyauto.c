@@ -96,6 +96,7 @@ static void raise_rights(void) {
 }
 
 /* a game running (an eboot with a PPSA / CUSA title ID) but GTA VI, or 0 */
+static char g_title[10];
 static pid_t find_any(void) {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
     size_t len = 0;
@@ -119,7 +120,7 @@ static pid_t find_any(void) {
             for (size_t o = 0; o + 9 <= sizeof(ai); o++)
                 if ((!memcmp(a + o, "PPSA", 4) || !memcmp(a + o, "CUSA", 4)) && a[o + 4] >= '0' && a[o + 4] <= '9') {
                     if (memcmp(a + o, GTA_TITLE, 9) != 0)
-                        found = ki->ki_pid;
+                        found = ki->ki_pid, memcpy(g_title, a + o, 9), g_title[9] = 0;
                     break;
                 }
         }
@@ -241,8 +242,8 @@ int main(void) {
     unsigned quick = 0; /* loaders in a row that stopped with no game: something is wrong, slow down */
     for (unsigned cycle = 1;; cycle++) {
         if (find_any() > 0) {
-            logf_("cycle %u: a game is running - waiting for it to close (frame generation arms with no game running)\n",
-                  cycle);
+            logf_("cycle %u: %s is running - waiting for it to close (frame generation arms with no game running)\n",
+                  cycle, g_title);
             while (find_any() > 0)
                 nap(2);
             nap(2);
@@ -282,10 +283,10 @@ int main(void) {
             continue;
         }
         quick = 0;
-        logf_("cycle %u: a game started (pid %d)\n", cycle, (int)game);
+        logf_("cycle %u: %s started (pid %d)\n", cycle, g_title, (int)game);
         while (find_any() == game)
             nap(2);
-        logf_("cycle %u: the game closed\n", cycle);
+        logf_("cycle %u: %s closed\n", cycle, g_title);
         for (int i = 0; i < 15 && alive(armed); i++) /* the loader exits after the game */
             nap(1);
     }
