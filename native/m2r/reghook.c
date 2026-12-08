@@ -32,6 +32,13 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
             r[5] = 1;
         }
     }
+    /* any game: 120 Hz output, asked for before the registration (the game's output is open by now) */
+    if (s->fn_vo_cfg && s->fn_vo_sup && s->vo_cfg_rc == -111) {
+        typedef int32_t (*vo_t)(int32_t, uint32_t, const void *, const void *, const void *);
+        const int32_t sup = ((vo_t)s->fn_vo_sup)((int32_t)handle, 15, 0, 0, 0);
+        s->vo_sup_rc = sup;
+        s->vo_cfg_rc = sup > 0 ? ((vo_t)s->fn_vo_cfg)((int32_t)handle, 15, 0, 0, 0) : -112;
+    }
     /* install the second-allocator hook (13.00): the 6.2 GiB call goes through a different import
      * (0x800299610) than libkernel's AllocateDirectMemory. Patch its GOT slot here, at registration,
      * on the game's main thread - where direct-memory queries/allocations actually work. */

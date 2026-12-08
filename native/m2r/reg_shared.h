@@ -153,6 +153,12 @@ struct reg_shared {
     uint64_t resv_at;        /* struct any_resv in the game (0 = none) */
     uint64_t fn_release;     /* sceKernelReleaseDirectMemory */
     int64_t resv_release_rc; /* its rc (-111 = not done) */
+    /* any game: 120 Hz output asked for right before the game's registration (after its sceVideoOutOpen), the moment
+     * the PS Patch System's "120 Hz forced" uses; fn_vo_cfg = 0: not asked. */
+    uint64_t fn_vo_sup; /* sceVideoOutIsOutputSupported */
+    uint64_t fn_vo_cfg; /* sceVideoOutConfigureOutput */
+    int64_t vo_sup_rc;  /* -111 = not called */
+    int64_t vo_cfg_rc;  /* -111 = not called, -112 = not offered */
     struct h2_ent {
         uint64_t size, start, end, phys;
         int32_t type;

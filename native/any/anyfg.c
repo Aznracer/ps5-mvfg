@@ -220,7 +220,7 @@ static void install_cfg(pid_t pid) {
         cur = kernel_dynlib_handle(pid, "libSceVideoOut.sprx", &h) == 0
                   ? (uint64_t)kernel_dynlib_dlsym(pid, h, "sceVideoOutConfigureOutput") : 0;
         if (!cur) {
-            out("120 Hz: ConfigureOutput not found in libSceVideoOut: not hooked\n");
+            out("120 Hz: the video library is not loaded yet: asked at registration instead\n");
             return;
         }
     }

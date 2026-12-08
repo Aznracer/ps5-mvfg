@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <stddef.h>
 #include <unistd.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
@@ -390,6 +391,12 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
     s.resv_at = g_any.resv_at; /* the reservation the any loader's allocator hook took: given back at registration */
     s.fn_release = lib_sym(pid, kl, 3, "sceKernelReleaseDirectMemory");
     s.resv_release_rc = -111;
+    s.vo_sup_rc = s.vo_cfg_rc = -111;
+    if (access("/data/ps5-fg/switches/any-60hz", F_OK) != 0) {
+        const char *const vl[] = {"libSceVideoOut.sprx"};
+        s.fn_vo_sup = lib_sym(pid, vl, 1, "sceVideoOutIsOutputSupported");
+        s.fn_vo_cfg = lib_sym(pid, vl, 1, "sceVideoOutConfigureOutput");
+    }
     s.got2 = 0; /* no hook2: the module region and pool are taken late by the flip hook (the 11.40 path) */
     s.hook2_addr = 0;
 #else
@@ -525,6 +532,20 @@ int main(void) {
         rd(hooked, data, &s, sizeof(s));
         if (s.seen_calls > 0)
             break;
+#ifdef ANY_GAME
+        /* the video library may not be loaded yet when the hook went in: resolve it while the game starts up */
+        if (!s.fn_vo_cfg && s.vo_cfg_rc == -111 && access("/data/ps5-fg/switches/any-60hz", F_OK) != 0) {
+            const char *const vl[] = {"libSceVideoOut.sprx"};
+            const uint64_t fv[2] = {lib_sym(hooked, vl, 1, "sceVideoOutIsOutputSupported"),
+                                    lib_sym(hooked, vl, 1, "sceVideoOutConfigureOutput")};
+            if (fv[0] && fv[1]) {
+                /* the check first, then the call: the hook reads fn_vo_cfg only with fn_vo_sup set */
+                wr(hooked, data + offsetof(struct reg_shared, fn_vo_sup), &fv[0], 8);
+                wr(hooked, data + offsetof(struct reg_shared, fn_vo_cfg), &fv[1], 8);
+                out("120 Hz: the video library resolved after %d ms\n", i * POLL_MS);
+            }
+        }
+#endif
         sleep_ms(POLL_MS);
         if (i % (8000 / POLL_MS) == (8000 / POLL_MS) - 1)
             out("...hooked pid %d, waiting for its registration (%ds)\n", hooked, (i + 1) * POLL_MS / 1000);
@@ -552,6 +573,15 @@ int main(void) {
         out("m2inj: done\n");
         return 1;
     }
+#ifdef ANY_GAME
+    if (s.vo_cfg_rc == -111)
+        out("120 Hz: not asked at registration (%s)\n", s.fn_vo_cfg ? "the hook did not get to it" : "the video library was not found, or any-60hz is set");
+    else if (s.vo_cfg_rc == -112)
+        out("120 Hz: the screen does not offer it (IsOutputSupported %#x)\n", (unsigned)s.vo_sup_rc);
+    else
+        out("120 Hz: asked at registration: IsOutputSupported %#x, ConfigureOutput %#x%s\n", (unsigned)s.vo_sup_rc,
+            (unsigned)s.vo_cfg_rc, s.vo_cfg_rc == 0 ? " (ok)" : " (refused)");
+#endif
     out("game call: handle %#lx set %lu start %lu count %lu attr %#lx; game buffers %#lx %#lx\n", (unsigned long)s.last[0],
         (unsigned long)s.last[1], (unsigned long)s.last[2], (unsigned long)s.last[3], (unsigned long)s.last[4],
         (unsigned long)s.game_bufs[0], (unsigned long)s.game_bufs[1]);
