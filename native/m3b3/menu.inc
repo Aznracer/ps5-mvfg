@@ -659,7 +659,7 @@ static bool menu_upscaler_greyed(void)
 static bool menu_ups_sizes(uint32_t sz[4])
 {
 #if G6_MVVIEW
-    if (g_mv_pssr || !mv_plausible(MV_OBJ_FALLBACK))
+    if (any_game() || g_mv_pssr || !mv_plausible(MV_OBJ_FALLBACK)) /* any game: GTA VI's upscaler object is not there */
         return false;
     for (int i = 0; i < 4; i++)
     {
@@ -968,7 +968,7 @@ static void mp_save(void)
 static int menu_out_now(void)
 {
 #if G6_MVVIEW
-    if (!mv_plausible(MV_OBJ_FALLBACK))
+    if (any_game() || !mv_plausible(MV_OBJ_FALLBACK)) /* any game: GTA VI's upscaler object is not there */
         return -1;
     const uint32_t post = *(const volatile uint32_t *)(uintptr_t)(MV_OBJ_FALLBACK + 0x94ull);
     if (post == 0x3f800000u) /* 1.0 */

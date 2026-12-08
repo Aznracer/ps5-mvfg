@@ -1507,7 +1507,8 @@ static bool wait_label(uint32_t seq)
     bool looked = false; /* the label had not landed at the first look */
 #if G6_MVVIEW
     g_fxo_frames++;
-    ul_fx_frame(); /* the L3+R3 effect just started: its descriptors re-pointed before more of its frames run */
+    if (!any_game()) /* GTA VI's L3+R3 effect: its memory is not in another game */
+        ul_fx_frame(); /* the L3+R3 effect just started: its descriptors re-pointed before more of its frames run */
 #endif
     for (uint32_t spin = 0;; spin++)
     {
