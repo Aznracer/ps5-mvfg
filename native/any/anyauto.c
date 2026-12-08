@@ -233,7 +233,7 @@ int main(void) {
     raise_rights();
     (void)unlink(LOG_PATH);
     take_lock();
-    logf_("resident (loader %zu bytes embedded)\n", (size_t)(g_payload_end - g_payload));
+    logf_("resident (built " __DATE__ " " __TIME__ ", loader %zu bytes embedded)\n", (size_t)(g_payload_end - g_payload));
     printf("ps5-fg-anyauto: resident. Start any game (GTA VI has its own launcher): a new one is learned while you play,\n"
            "a learned one gets frame generation. Log: %s\n", LOG_PATH);
     fflush(stdout);
