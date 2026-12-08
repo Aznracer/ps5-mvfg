@@ -589,7 +589,7 @@ dyn_done:
         {
             char np[80];
             snprintf(np, sizeof(np), "/data/ps5-fg/switches/nopool-%s", g_any.title);
-            if (stat(np, &pst) == 0)
+            if (g_any.nopool || stat(np, &pst) == 0)
                 force_off = 1;
         }
 #endif
@@ -599,9 +599,11 @@ dyn_done:
         if (base)
             s.pool_bytes = 0;
         out("flip-hook pool: %s (direct memory %lld MiB%s)\n",
-            base ? "none - a base PS5, the driver maps its own memory" : "1.25 GiB (not a base PS5)",
+            base ? (force_off ? "none - the driver maps its own memory as it is needed"
+                              : "none - a base PS5, the driver maps its own memory")
+                 : "1.25 GiB (not a base PS5)",
             (long long)(dms >> 20),
-            force_off ? ", /data/ps5-fg/switches/nopool" : force_on ? ", /data/ps5-fg/switches/pool"
+            force_off ? ", nopool (a switch or the game's profile)" : force_on ? ", /data/ps5-fg/switches/pool"
             : !trusted ? " - not a reading to trust: on a base PS5 /data/ps5-fg/switches/nopool turns the pool off" : "");
     }
 #endif

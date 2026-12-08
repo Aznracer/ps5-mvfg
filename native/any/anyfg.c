@@ -471,15 +471,16 @@ struct any_profile {
     const char *refuse;   /* why frame generation cannot run in it, or NULL */
     const char *mode;     /* its default Mode's switch (any-60hz: 30 -> 60, any-40, any-gens1), or NULL: AUTO */
     int wait_s;           /* seconds from the display registration to loading frame generation; 0: ANY_WAIT_S */
+    int nopool;           /* 1: LSFG's memory mapped as it is needed, not 1.25 GiB at once (a game that runs short) */
 };
 static const struct any_profile PROFILES[] = {
-    {"PPSA32236", "Tokyo Xtreme Racer", NULL, NULL, 0},
-    {"PPSA01603", "Hogwarts Legacy", NULL, "any-60hz", 60}, /* swings between 30 and 60: a steady 30 -> 60; at 25 s it
+    {"PPSA32236", "Tokyo Xtreme Racer", NULL, NULL, 0, 0},
+    {"PPSA01603", "Hogwarts Legacy", NULL, "any-60hz", 60, 1}, /* swings between 30 and 60: a steady 30 -> 60; at 25 s it
                                                              * closed in module_start (mprotect -1), at 60 s it ran */
     {"PPSA26344", "Ghost of Yotei",
      "it plans all of its memory (13792 of 13794 MiB): any memory taken for frame generation, or its largest pool "
      "made smaller, ends the game",
-     NULL, 0},
+     NULL, 0, 0},
 };
 static const struct any_profile *profile_of(const char *title) {
     for (size_t i = 0; i < sizeof(PROFILES) / sizeof(PROFILES[0]); i++)
@@ -744,6 +745,12 @@ static int run_game(pid_t pid, const char *title) {
         return 1;
     }
     g_any.safe = fails > 0;
+    {
+        const struct any_profile *pp = profile_of(title);
+        g_any.nopool = pp && pp->nopool;
+        if (g_any.nopool)
+            out("profile: no 1.25 GiB pool - LSFG's memory mapped as it is needed (its own menu needs the room)\n");
+    }
     if (g_any.safe) {
         out("%s: the last start failed (%d in a row) - a safe start: anti-lag, sharpening, ghost fix off, loaded later\n", title,
             fails);
