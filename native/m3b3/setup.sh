@@ -173,6 +173,8 @@ if [ "$copyin_have" != "$copyin_want" ]; then
 fi
 cp "$M3/copyin.inc" /tmp/copyin.inc       # the frame copy-in on the GPU (included by the inline loop)
 cp "$M3/copyin_spv.h" /tmp/copyin_spv.h   # its shader (gen_copyin_spv_h.sh from copyin.comp)
+cp "$M3/anyguard.inc" /tmp/anyguard.inc       # any game: the ghost fix
+cp "$M3/anyguard_spv.h" /tmp/anyguard_spv.h   # its shader (anyguard.comp)
 cp "$M3/dccin_spv.h" /tmp/dccin_spv.h     # the DCC copy-in shader (gen_dccin_spv_h.sh from dccin.comp; any game)
 cp "$M3/early.inc" /tmp/early.inc         # the early timing: each block right after its own frame (inline loop)
 cp "$M3/timeline.inc" /tmp/timeline.inc   # one line a minute in ps5-fg-timeline.txt (inline loop)

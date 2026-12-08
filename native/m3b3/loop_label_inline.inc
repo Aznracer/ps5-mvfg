@@ -323,6 +323,7 @@ static void start_hk_thread(void)
 #include "fsr3.inc" /* AMD FidelityFX FSR 3.1 (OF + Frame Interpolation); /data/ps5-fg/switches/fsr3 or menu Generator -> FSR3 */
 #endif
 #include "lsfg_hdr.inc" /* LSFG with 10-bit (HDR) display buffers: its views read/written as 2_10_10_10 per block */
+#include "anyguard.inc" /* any game: the ghost fix on LSFG's frames (ghostfix-<title ID>) */
 #include "post_rcas.inc" /* FidelityFX RCAS sharpening + optional color/contrast polish (SDR + 10-bit HDR) */
 #endif
 #include "padhook.inc" /* remote camera control for unattended testing (/data/ps5-fg/logs/ps5-fg-pad.txt) */
@@ -2652,6 +2653,7 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
         /* LSFG generated (or tried): the game's motion snapshot, and the Guard on its frames (mvfg.inc) */
         if (!(g_fsr3_on && g_fsr3_ready) && !(g_fg_ready && g_fg_copy) && !g_fg_on)
             lsfg_guard_record(cmd, seq, gens, target, has_gens);
+        anyguard_record(cmd, gens, target, has_gens); /* any game: the ghost fix (anyguard.inc) */
 #else
         {
             const chain_slot &ps = g_slots[(seq - 1) % 3];
@@ -2664,6 +2666,7 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
                                              : (g_backend->Record(cmd, gens, target) && lh_ok));
         if (!(g_fg_ready && g_fg_copy) && !g_fg_on)
             lsfg_guard_record(cmd, seq, gens, target, has_gens);
+        anyguard_record(cmd, gens, target, has_gens); /* any game: the ghost fix (anyguard.inc) */
 #endif
         g_fg_post_pre = false; /* the generator has recorded: nothing after it reads the sharpened pictures */
 #if G6_FSR3
