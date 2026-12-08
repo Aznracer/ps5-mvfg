@@ -6,7 +6,7 @@
  * the whole background in a camera turn and missed the head: replaced. Recorded right after LSFG's passes, on each generated frame of the block.
  *
  * Per game, live: /data/ps5-fg/switches/ghostfix-<title ID> turns it on, ghostfix-debug-<title ID> tints what it
- * replaces (magenta), to judge it. The views are LSFG's own (frames and outputs): with 10-bit buffers lsfg_hdr.inc has
+ * replaces (magenta: a still place, cyan: a cross-fade at a moving edge), to judge it. The views are LSFG's own (frames and outputs): with 10-bit buffers lsfg_hdr.inc has
  * put the 2_10_10_10 words on them for this block, so the pass reads and writes decoded colours either way. */
 
 #include "anyguard_spv.h"
@@ -27,6 +27,7 @@ struct ag_push
     uint32_t w, h;
     float t, still, bad;
     uint32_t debug;
+    float move, fade;
 };
 
 static void ag_init(VkDevice device)
@@ -138,8 +139,9 @@ static void anyguard_record(VkCommandBuffer cmd, uint32_t gens, uint32_t target,
         }
         vkUpdateDescriptorSets(g_ag_device, 4, w, 0, nullptr);
         /* still: the real frames within ~3 % of each other; bad: the generated pixel ~10 % off them (PQ / sRGB values) */
+        /* move / fade: real frames ~8 % apart, the generated pixel within a quarter of that of their mix (anyguard.comp) */
         const ag_push pc = {LSFG_W, LSFG_H, gens == 2 ? (g ? 2.0f / 3.0f : 1.0f / 3.0f) : 0.5f, 0.03f, 0.10f,
-                            dbg ? 1u : 0u};
+                            dbg ? 1u : 0u, 0.08f, 0.25f};
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_ag_playout, 0, 1, &g_ag_set[g], 0, nullptr);
         vkCmdPushConstants(cmd, g_ag_playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDispatch(cmd, (LSFG_W + 7u) / 8u, (LSFG_H + 7u) / 8u, 1);

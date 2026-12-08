@@ -5,6 +5,11 @@
 // and after, the area around it too) while the generated pixel is far from both: LSFG invented it - it gets the real
 // frames' pixel (their mix at the frame's moment). Wherever the real frames differ (anything moving on screen, a camera
 // pan) nothing is touched, so turning the camera keeps LSFG's smooth motion. Debug: the replaced pixels tinted.
+// 2026-12-08 (third try): that caught only the inside of a face (cheeks, forehead); the ghost is at the head's edges,
+// which move a little between the real frames. There LSFG's optical flow fails and it cross-fades: the generated pixel
+// is the mix of the two real pixels at the same place, a double image. A pixel LSFG really moved matches one of the
+// real frames a few pixels away instead. So where the real frames differ, a generated pixel that is their mix and
+// matches neither nearby gets the real frame nearer in time: one head, at the real frame's place.
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform texture2D prevf;
@@ -18,6 +23,8 @@ layout(push_constant) uniform PC
     float still; // the real frames count as the same below this difference (0..1 per channel), the area around too
     float bad;   // and the generated pixel as invented when this far from them
     uint debug;  // 1: tint what is replaced
+    float move;  // cross-fade test: the real frames differ by more than this
+    float fade;  // and the generated pixel is within this share of that difference of their mix
 } pc;
 float d3(vec3 a) { return max(max(abs(a.r), abs(a.g)), abs(a.b)); }
 float dpn(ivec2 q)
@@ -31,9 +38,32 @@ void main()
     if (q.x >= int(pc.w) || q.y >= int(pc.h))
         return;
     const vec4 p = texelFetch(prevf, q, 0), n = texelFetch(nextf, q, 0), g = texelFetch(genr, q, 0);
-    if (d3(p.rgb - n.rgb) > pc.still)
-        return; /* moving here: LSFG's */
     const vec4 m = mix(p, n, pc.t);
+    const float dd = d3(p.rgb - n.rgb);
+    if (dd > pc.still)
+    {
+        /* moving here: LSFG's, unless it cross-faded (a ghost) */
+        if (dd < pc.move)
+            return;
+        const float tol = pc.fade * dd;
+        if (d3(g.rgb - m.rgb) > tol || d3(g.rgb - p.rgb) < tol || d3(g.rgb - n.rgb) < tol)
+            return; /* not a mix of the two, or one of them */
+        const ivec2 hi = ivec2(int(pc.w) - 1, int(pc.h) - 1);
+        for (int r = 2; r <= 6; r += 2)
+            for (int k = 0; k < 8; k++)
+            {
+                const ivec2 o = ivec2(k == 0 || k == 4 || k == 5 ? r : k == 1 || k == 6 || k == 7 ? -r : 0,
+                                      k == 2 || k == 4 || k == 6 ? r : k == 3 || k == 5 || k == 7 ? -r : 0);
+                const ivec2 c = clamp(q + o, ivec2(0), hi);
+                if (d3(g.rgb - texelFetch(prevf, c, 0).rgb) < tol || d3(g.rgb - texelFetch(nextf, c, 0).rgb) < tol)
+                    return; /* found a few pixels away: LSFG moved it */
+            }
+        vec4 v = pc.t > 0.5 ? n : p;
+        if (pc.debug != 0u)
+            v.rgb = mix(v.rgb, vec3(0.0, 1.0, 1.0), 0.6); /* cyan: a cross-fade replaced */
+        imageStore(genw, q, v);
+        return;
+    }
     if (d3(g.rgb - m.rgb) < pc.bad)
         return; /* LSFG agrees with the real frames */
     /* still around it too (4 px each way): a moving edge that happens to land on the same value is left alone */
