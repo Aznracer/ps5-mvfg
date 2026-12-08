@@ -74,7 +74,11 @@ static unsigned g_nbuf(void) {
 /* how long main() watches for the launch: WAIT_LAUNCH_S, or < 0 = no limit (the one payload sets that when the
  * auto-launcher armed it: it is sent before the game starts and waits for whenever the player launches it) */
 int m2inj_wait_launch_s = WAIT_LAUNCH_S;
+#ifdef ANY_GAME
+#define WAIT_REG_S 600 /* any game: some show their display only after long intros (PPSA01603: past 90 s) */
+#else
 #define WAIT_REG_S 90
+#endif
 
 typedef struct app_info {
     uint32_t app_id;
