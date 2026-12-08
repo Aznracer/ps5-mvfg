@@ -576,10 +576,23 @@ int main(void) {
     }
 #ifdef ANY_GAME
     if (s.dcc) {
-        out("this game shows compressed display buffers (a metadata plane per buffer, record %#lx %#lx): frame generation\n"
-            "cannot use them yet - its registrations were left alone, nothing else changed\nm2inj: done\n",
-            (unsigned long)s.raw_rec[0], (unsigned long)s.raw_rec[1]);
-        return 1;
+        out("this game shows compressed display buffers (a metadata plane per buffer): frame generation cannot use them\n"
+            "yet - its registrations were left alone, nothing else changed. What it registered:\n");
+        for (uint64_t c = 0; c < s.ncalls && c < 4; c++) {
+            const struct reg_call *k = &s.calls[c];
+            out("  call %lu: set %lu start %lu count %lu\n    attr", (unsigned long)c, (unsigned long)k->set,
+                (unsigned long)k->start, (unsigned long)k->count);
+            for (int i = 0; i < 8; i++)
+                out(" %#lx", (unsigned long)k->attr[i]);
+            out("\n    records");
+            for (int i = 0; i < 8; i++)
+                out(" %#lx", (unsigned long)k->rec[i]);
+            out("\n");
+        }
+        g_any.dcc_data = s.calls[0].rec[0];
+        g_any.dcc_meta = s.calls[0].rec[1];
+        out("m2inj: done\n");
+        return 0;
     }
     if (s.vo_cfg_rc == -111)
         out("120 Hz: not asked at registration (%s)\n", s.fn_vo_cfg ? "the hook did not get to it" : "the video library was not found, or any-60hz is set");

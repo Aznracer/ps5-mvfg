@@ -160,6 +160,12 @@ struct reg_shared {
     int64_t vo_sup_rc;  /* -111 = not called */
     int64_t vo_cfg_rc;  /* -111 = not called, -112 = not offered */
     uint64_t any_mode;  /* 1 = the any-game loader armed this hook */
+    struct reg_call {   /* any game: each registration as the hook saw it (the first 4) */
+        uint64_t set, start, count;
+        uint64_t attr[8];
+        uint64_t rec[8];
+    } calls[4];
+    uint64_t ncalls;
     uint64_t dcc;       /* any game: the game's display buffers carry a metadata plane (compressed): ours are not added */
     struct h2_ent {
         uint64_t size, start, end, phys;

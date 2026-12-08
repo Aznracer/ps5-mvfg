@@ -526,6 +526,24 @@ int main(void) {
         struct reg_shared rs;
         const uintptr_t base = (uintptr_t)kernel_dynlib_mapbase_addr(pid, 0);
         memset(&rs, 0, sizeof(rs));
+        if (g_any.dcc_data) {
+            /* what is around a compressed display buffer: the image, what follows it, the registered metadata */
+            const uint64_t at[] = {g_any.dcc_data, g_any.dcc_data + 0x1FE0000, g_any.dcc_meta, g_any.dcc_meta + 0x10000};
+            static const char *const nm[] = {"image", "image + 0x1FE0000", "metadata", "metadata + 64 KiB"};
+            out("  (10 s for the game to draw, then its first display buffer's memory)\n");
+            sleep_ms(10000);
+            for (int i = 0; i < 4; i++) {
+                uint32_t w[16];
+                memset(w, 0, sizeof(w));
+                const int rc = mdbg_copyout(pid, (intptr_t)at[i], w, sizeof(w));
+                out("  %-18s %#lx (rc %d):", nm[i], (unsigned long)at[i], rc);
+                for (int j = 0; j < 16; j++)
+                    out(" %08x", w[j]);
+                out("\n");
+            }
+            out("anyfg: compressed display buffers - not supported yet. Report: %s\n", LOG_PATH);
+            return 1;
+        }
         if (!base || mdbg_copyout(pid, (intptr_t)(base + g_any.data_reg), &rs, sizeof(rs)) != 0 || !rs.expanded) {
             out("anyfg: the game did not take our display buffers: no frame generation. Report: %s\n", LOG_PATH);
             return 1;

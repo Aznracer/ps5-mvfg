@@ -16,6 +16,6 @@ struct any_game {
     uintptr_t cave_zeros, data_end, data_zeros;
     /* chosen by the loader */
     uintptr_t cave_reg, cave_thread;      /* the reghook blob, the module loader's thread blob (0x1000 each) */
-    uintptr_t data_reg, data_alloc;       /* reg_shared, alloc_shared (0x1000 each, the .bss tail) */
+    uintptr_t data_reg, data_alloc; uintptr_t dcc_data, dcc_meta;       /* reg_shared, alloc_shared (0x1000 each, the .bss tail) */
 };
 extern struct any_game g_any;

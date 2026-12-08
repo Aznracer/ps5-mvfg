@@ -34,6 +34,14 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
     }
     /* any game: display buffers with a metadata plane (DCC compressed scan-out) - ours have none and frame generation
      * cannot read compressed frames yet: leave the game's registrations alone */
+    if (s->any_mode && s->ncalls < 4) {
+        struct reg_call *c = &s->calls[s->ncalls++];
+        c->set = set_index, c->start = start_index, c->count = count;
+        for (int i = 0; i < 8; i++) {
+            c->attr[i] = attr ? ((const volatile uint64_t *)(uintptr_t)attr)[i] : 0;
+            c->rec[i] = buffers && (uint64_t)i < count * 4 ? ((const volatile uint64_t *)(uintptr_t)buffers)[i] : 0;
+        }
+    }
     if (s->any_mode && buffers && count && ((const volatile uint64_t *)(uintptr_t)buffers)[1]) {
         s->dcc = 1;
         s->want_expand = 0;
