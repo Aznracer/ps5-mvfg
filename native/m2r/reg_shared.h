@@ -159,6 +159,8 @@ struct reg_shared {
     uint64_t fn_vo_cfg; /* sceVideoOutConfigureOutput */
     int64_t vo_sup_rc;  /* -111 = not called */
     int64_t vo_cfg_rc;  /* -111 = not called, -112 = not offered */
+    uint64_t any_mode;  /* 1 = the any-game loader armed this hook */
+    uint64_t dcc;       /* any game: the game's display buffers carry a metadata plane (compressed): ours are not added */
     struct h2_ent {
         uint64_t size, start, end, phys;
         int32_t type;

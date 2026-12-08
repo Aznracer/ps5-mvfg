@@ -32,6 +32,16 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
             r[5] = 1;
         }
     }
+    /* any game: display buffers with a metadata plane (DCC compressed scan-out) - ours have none and frame generation
+     * cannot read compressed frames yet: leave the game's registrations alone */
+    if (s->any_mode && buffers && count && ((const volatile uint64_t *)(uintptr_t)buffers)[1]) {
+        s->dcc = 1;
+        s->want_expand = 0;
+    }
+    if (s->dcc)
+        return (uint64_t)(int64_t)((reg_fn)s->orig_register)((int32_t)handle, (int32_t)set_index, (int32_t)start_index,
+                                                             (void *)(uintptr_t)buffers, (int32_t)count,
+                                                             (void *)(uintptr_t)attr, (int32_t)a7, (void *)(uintptr_t)a8);
     /* any game: 120 Hz output, asked for before the registration (the game's output is open by now) */
     if (s->fn_vo_cfg && s->fn_vo_sup && s->vo_cfg_rc == -111) {
         typedef int32_t (*vo_t)(int32_t, uint32_t, const void *, const void *, const void *);

@@ -388,6 +388,7 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
 
     s.fn_mprotect = fmp;
 #ifdef ANY_GAME
+    s.any_mode = 1;
     s.resv_at = g_any.resv_at; /* the reservation the any loader's allocator hook took: given back at registration */
     s.fn_release = lib_sym(pid, kl, 3, "sceKernelReleaseDirectMemory");
     s.resv_release_rc = -111;
@@ -574,6 +575,12 @@ int main(void) {
         return 1;
     }
 #ifdef ANY_GAME
+    if (s.dcc) {
+        out("this game shows compressed display buffers (a metadata plane per buffer, record %#lx %#lx): frame generation\n"
+            "cannot use them yet - its registrations were left alone, nothing else changed\nm2inj: done\n",
+            (unsigned long)s.raw_rec[0], (unsigned long)s.raw_rec[1]);
+        return 1;
+    }
     if (s.vo_cfg_rc == -111)
         out("120 Hz: not asked at registration (%s)\n", s.fn_vo_cfg ? "the hook did not get to it" : "the video library was not found, or any-60hz is set");
     else if (s.vo_cfg_rc == -112)
