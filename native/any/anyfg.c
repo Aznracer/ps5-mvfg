@@ -240,8 +240,9 @@ struct any_shrink {
     uint32_t at[8];
 };
 static const struct any_shrink SHRINK[] = {
-    /* Ghost of Yotei 4696 MiB pool -> 3096 MiB: the allocation (+0x15af9a3) and four getters */
-    {"PPSA26344", UINT64_C(0x125800000), UINT64_C(0x64000000), {0x94048b, 0x9404fc, 0x94052b, 0x94059c, 0x15af9a3}},
+    /* (Ghost of Yotei's 4696 MiB pool at +0x94048b +0x9404fc +0x94052b +0x94059c +0x15af9a3 made smaller ended the game
+     * before its first display registration, 2026-12-07: it is refused below instead) */
+    {"", 0, 0, {0}},
 };
 static void shrink_pool(pid_t pid, const char *title) {
     for (size_t k = 0; k < sizeof(SHRINK) / sizeof(SHRINK[0]); k++) {
@@ -426,7 +427,16 @@ static int load_game(const char *title, struct any_game *g) {
 }
 _Static_assert(sizeof(struct reg_shared) <= 0x1800, "reg_shared must end before the reservation record");
 _Static_assert(sizeof(struct any_resv) <= 0x100 && sizeof(struct any_cfg) <= 0x700, "the records at +0x1800 / +0x1900");
+/* games frame generation cannot fit in, and why (tested) */
+static const char *refused(const char *title) {
+    if (!strcmp(title, "PPSA26344")) /* Ghost of Yotei, 2026-12-07 */
+        return "it plans all of its memory (13792 of 13794 MiB): any memory taken for frame generation, or its largest "
+               "pool made smaller, ends the game";
+    return NULL;
+}
 static const char *check_game(const struct any_game *g) {
+    if (refused(g->title))
+        return refused(g->title);
     if (!g->reg2_plt || !g->reg2_got)
         return "its display registration (sceVideoOutRegisterBuffers2) was not learned";
     if (!g->text_end || !g->image_end)
