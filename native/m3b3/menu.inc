@@ -1029,6 +1029,9 @@ static void menu_render_write(void)
 /* Mode from the frame-generation, frame-rate and 120 Hz switches */
 static int menu_mode_from_switches(void)
 {
+    if (any_game()) /* any game: its own switches (GTA VI's frame-rate and 120 Hz patches are not touched) */
+        return flag_on("any-off") ? MODE_OFF : flag_on("any-60hz") ? MODE_30_60 : flag_on("any-gens1") ? MODE_60_120
+                                                                                                 : MODE_40_120;
     const int g = flag_on("gens0") ? 2 : flag_on("gens1") ? 1 : 0;
     const int fps = flag_on("patch-fps-unlock") ? 1 : flag_on("patch-fps-40") ? 2 : flag_on("patch-fps-full") ? 3 : 0;
     const bool hz = flag_on("patch-120hz");
@@ -1129,7 +1132,17 @@ static void menu_write_style(void)
 static void menu_write_switches(void)
 {
     const int mode = g_ival[IT_MODE];
-    if (mode != MODE_OTHER)
+    if (any_game())
+    {
+        /* any game: 40 -> 120 and 60 -> 120 switch live; 30 -> 60 (no 120 Hz output) from the next launch */
+        if (mode != MODE_OTHER)
+        {
+            flag_set("any-off", mode == MODE_OFF || mode == MODE_UNLOCKED);
+            flag_set("any-gens1", mode == MODE_60_120);
+            flag_set("any-60hz", mode == MODE_30_60);
+        }
+    }
+    else if (mode != MODE_OTHER)
     {
         /* 40 -> 120: no frame-rate patch - with 120 Hz the payload switches 40 LOCK on by itself, unless a frame-rate
          * patch of the player's own XML is on (native/one/patches.inc) */
