@@ -750,7 +750,7 @@ static bool fsr3_active(void)
 }
 static void fsr3_poll(void)
 {
-    const bool flag = sw_on("/data/ps5-fg/switches/fsr3");
+    const bool flag = !any_game() && sw_on("/data/ps5-fg/switches/fsr3"); /* any game: no motion vectors for FSR3 */
     if (flag && !g_fsr3_tried && g_fsr3_dev != VK_NULL_HANDLE)
     {
         g_fsr3_tried = true;

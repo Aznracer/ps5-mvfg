@@ -27,14 +27,28 @@
 #include "fw_profiles.h"
 #include "proc_write.h"
 
-#define TITLE_ID "PPSA38500"
 #define AUTHID_DEBUGGER UINT64_C(0x4800000000010003)
+#ifdef ANY_GAME
+/* any game (native/any, 2026-12-07): the places learned for this title (/data/ps5-fg/games/<TITLE>.txt), offsets from
+ * the image base, instead of GTA VI's fixed ones */
+#include "any_game.h"
+#define TITLE_ID g_any.title
+#define VA_REG_STUB g_any.reg2_plt
+#define VA_REG_GOT g_any.reg2_got
+#define VA_CAVE g_any.cave_reg
+#define VA_CAVE_LEN 0x1000u
+#define VA_DATA g_any.data_reg
+#define VA_EBOOT_END g_any.image_end
+#else
+#define TITLE_ID "PPSA38500"
 #define VA_REG_STUB 0x8f678e0u
 #define VA_REG_GOT 0xa3eaa28u
 #define VA_CAVE 0x8f6a000u
 #define VA_CAVE_END 0x8f6c000u
+#define VA_CAVE_LEN (VA_CAVE_END - VA_CAVE)
 #define VA_DATA 0xe7c6000u
 #define VA_EBOOT_END 0xe7c8000u
+#endif
 #define BUF_BYTES 33423360ULL
 /* NBUF = how many of OUR buffers we append to the game's 2 (total registered = 2 + NBUF). 4 is the
  * frame loop's need (2 gen/real pairs) and the proven 11.40 value. On 13.00 that total (6) blanks
@@ -328,7 +342,7 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
         return 0;
     }
 
-    static uint8_t blob[VA_CAVE_END - VA_CAVE];
+    static uint8_t blob[VA_CAVE_LEN];
     memcpy(blob, reghook_blob, reghook_blob_len);
     int nph = 0;
     for (unsigned i = 0; i + 8 <= reghook_blob_len; i++) {
@@ -361,15 +375,24 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
      * on any other firmware (11.60) it is a wild jump at the game's 6.2 GiB allocation. Without hook2 the
      * module region + pool are taken late by the SetFlip hook (threadblob a_sf), the 11.40 path. */
     uint64_t v2 = 0;
+#ifdef ANY_GAME
+    s.fn_alloc2 = 0; /* GTA VI's second allocator: not in another game */
+#else
     (void)rd(pid, base + REG_VA_GOT2, &v2, 8);
     s.fn_alloc2 = fw_alloc2_at_arm(g_fw, v2, base, REG_VA_EBOOT_END);
+#endif
     out("second allocator GOT %#lx = %#lx -> fn_alloc2 %#lx (%s)\n", (unsigned long)(base + REG_VA_GOT2),
         (unsigned long)v2, (unsigned long)s.fn_alloc2,
         !s.fn_alloc2 ? "unresolved: re-read at registration" : s.fn_alloc2 == v2 ? "resolved" : "firmware fallback");
 
     s.fn_mprotect = fmp;
+#ifdef ANY_GAME
+    s.got2 = 0; /* no hook2: the module region and pool are taken late by the flip hook (the 11.40 path) */
+    s.hook2_addr = 0;
+#else
     s.got2 = base + REG_VA_GOT2;
     s.hook2_addr = cave + REG_HOOK2_OFF;
+#endif
     s.want_expand = 1;
     s.nbuf = g_nbuf();
     s.buf_bytes = BUF_BYTES;

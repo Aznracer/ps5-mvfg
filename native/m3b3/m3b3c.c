@@ -57,13 +57,28 @@ extern const unsigned char _binary_lossless_bin_end[];
 
 #define TITLE_ID "PPSA38500"
 #define AUTHID_DEBUGGER UINT64_C(0x4800000000010003)
+#ifdef ANY_GAME
+/* any game (native/any): the places learned for this title, offsets from the image base */
+#include "any_game.h"
+#undef TITLE_ID
+#define TITLE_ID g_any.title
+#define VA_SF_STUB g_any.dcbflip_plt
+#define VA_SF_GOT g_any.dcbflip_got
+#define VA_CAVE g_any.cave_thread
+#define VA_CAVE_LEN 0x1000u
+#define VA_DATA g_any.data_alloc
+#define VA_REG_DATA g_any.data_reg
+#define VA_EBOOT_END g_any.image_end
+#else
 #define VA_SF_STUB 0x8f69210u
 #define VA_SF_GOT 0xa3eb6c0u
 #define VA_CAVE 0x8f6b000u
 #define VA_CAVE_END 0x8f6c000u
+#define VA_CAVE_LEN (VA_CAVE_END - VA_CAVE)
 #define VA_DATA 0xe7c7000u
 #define VA_REG_DATA 0xe7c6000u /* the reghook's reg_shared (m2r), for the pre-allocated module region */
 #define VA_EBOOT_END 0xe7c8000u
+#endif
 #define THREAD_ENTRY_OFF 0x400u
 #define MARKER_PATH "/data/ps5-fg/logs/ps5-lsfg-ok.txt"
 #define RUN_ENTRY 1 /* 0 = dry run: load + relocate + resolve imports, but do NOT call module_start */
@@ -500,7 +515,7 @@ dyn_done:
     }
 
     /* ---- install the hook + shared struct ---- */
-    static uint8_t blob[VA_CAVE_END - VA_CAVE];
+    static uint8_t blob[VA_CAVE_LEN];
     memcpy(blob, threadblob_blob, threadblob_blob_len);
     int nph = 0;
     for (unsigned i = 0; i + 8 <= threadblob_blob_len; i++) {
@@ -578,6 +593,15 @@ dyn_done:
             force_off ? ", /data/ps5-fg/switches/nopool" : force_on ? ", /data/ps5-fg/switches/pool"
             : !trusted ? " - not a reading to trust: on a base PS5 /data/ps5-fg/switches/nopool turns the pool off" : "");
     }
+#endif
+#ifdef ANY_GAME
+    s.any_mode = 1;
+    s.any_setflip_got = base + g_any.dcbflip_got;
+    s.any_submitdcb_got = g_any.submitdcb_got ? base + g_any.submitdcb_got : 0;
+    s.any_reg_struct = base + g_any.data_reg;
+    s.any_pad_got = g_any.pad_got ? base + g_any.pad_got : 0;
+    s.any_image_end = base + g_any.image_end;
+    memcpy(s.any_title, g_any.title, 10);
 #endif
     /* the module writes its own marker; open/write/close fn pointers are not used by module_start */
     s.fn_open = 0;

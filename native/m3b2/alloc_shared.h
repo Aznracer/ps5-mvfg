@@ -89,4 +89,13 @@ struct alloc_shared {
     uint64_t fn_thread_name; /* int sceKernelGetThreadName(uint32_t tid, char *name) */
     uint64_t fn_soc_clock;   /* int sceKernelGetSocClock(uint32_t domains[32]) - [20] = GPU MHz */
     uint64_t fn_soc_power;   /* int sceKernelGetSocPowerConsumption(uint32_t raw[28]) - mW in raw[lane * 3] */
+    /* any game (native/any, 2026-12-07): the game's places learned by anyprobe, as absolute addresses. any_mode = 0:
+     * GTA VI, its fixed addresses (the fields below unused). Appended: every field above keeps its offset. */
+    uint64_t any_mode;
+    uint64_t any_setflip_got;   /* sceAgcDcbSetFlip's GOT slot */
+    uint64_t any_submitdcb_got; /* sceAgcDriverSubmitDcb's GOT slot (0 = not learned) */
+    uint64_t any_reg_struct;    /* the reghook's reg_shared */
+    uint64_t any_pad_got;       /* scePadReadState's GOT slot (0 = not learned: no menu by the pad) */
+    uint64_t any_image_end;     /* the game image's end */
+    char any_title[16];
 };

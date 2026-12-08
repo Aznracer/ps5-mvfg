@@ -29,7 +29,7 @@
 #include "menu_draw.h"
 #define G6_HAS_MENU 1 /* lsfg_test.cpp: give the menu its memory at bring-up */
 
-#define MENU_PAD_GOT (GAME_BASE + 0xa3ea780ull) /* scePadReadState */
+#define MENU_PAD_GOT (g_any_mode ? g_any_pad_got : GAME_BASE + 0xa3ea780ull) /* scePadReadState (any game: learned, 0 = none) */
 #define MB_OPTIONS 0x8u
 #define MB_UP 0x10u
 #define MB_RIGHT 0x20u
@@ -1047,6 +1047,8 @@ static int menu_mode_from_switches(void)
 /* 120 Hz output wanted by the menu (OTHER: the switch as it is) */
 static bool menu_hz_wanted(void)
 {
+    if (any_game())
+        return !flag_on("any-60hz");
     const int m = g_ival[IT_MODE];
     return m == MODE_OTHER ? flag_on("patch-120hz") : m == MODE_40_120 || m == MODE_60_120;
 }
@@ -1258,7 +1260,9 @@ static bool menu_hz_apply(int32_t handle, bool configure, const char *when)
 static void menu_hz_bringup(int32_t handle)
 {
     g_hz_handle = handle;
-    const bool want = flag_on("patch-120hz");
+    bool want = flag_on("patch-120hz");
+    if (any_game())
+        want = !flag_on("any-60hz"); /* any game: 120 Hz output when the screen offers it (60 -> 120) */
     g_hz_applied = want ? 1 : 0;
     if (menu_hz_apply(handle, want, "bring-up"))
     {
@@ -2129,8 +2133,8 @@ static void menu_install(void)
          g_ival[IT_PRESET] < g_mp_n ? g_mp[g_ival[IT_PRESET]].name : "CUSTOM / STOCK");
     md_init_tiling();
     g_menu_install_t = tsc();
-    const uint64_t cur = *(volatile uint64_t *)(uintptr_t)MENU_PAD_GOT;
-    if (!cur || (cur >= GAME_BASE && cur < GAME_BASE + 0xe7c8000ull))
+    const uint64_t cur = MENU_PAD_GOT ? *(volatile uint64_t *)(uintptr_t)MENU_PAD_GOT : 0;
+    if (!cur || (cur >= GAME_BASE && cur < GAME_IMAGE_END))
     {
         g_menu_hook_rc = 1; /* not a library address: leave it */
     }

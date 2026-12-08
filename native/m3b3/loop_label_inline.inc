@@ -992,6 +992,12 @@ static bool data_flag(const char *path)
 }
 static void game_fps_read(void)
 {
+    if (any_game())
+    {
+        /* any game: GTA VI's frame step is not there - the game paces itself, no cap of ours */
+        g_game_step = 0, g_game_fps = 0, g_game_fps_why = "another game (not GTA VI): it paces itself - no cap of ours";
+        return;
+    }
     g_game_step = *GT_STEP;
     if (g_game_step == GT_STEP_STOCK)
         g_game_fps = 30, g_game_fps_why = "no frame-rate patch: the game steps its world per frame, timed for 30 fps";
@@ -1076,6 +1082,8 @@ static bool g_step_ours = false;
 static uint64_t g_step_writes = 0, g_step_restores = 0;
 static void live_step(void)
 {
+    if (any_game())
+        return; /* GTA VI's frame step only */
     if (sw_on("/data/ps5-fg/switches/nolivestep"))
         return;
     const int m = g_ival[IT_MODE];
@@ -1206,6 +1214,10 @@ static void poll_live_switches(void)
         want = 0;
     else if (sw_on("/data/ps5-fg/switches/gens1"))
         want = 1;
+    /* any game (native/any): one generated frame per real one (60 -> 120 on a 120 Hz output, 30 -> 60 at 60 Hz);
+     * /data/ps5-fg/switches/any-off shows the game's own frames */
+    if (any_game())
+        want = sw_on("/data/ps5-fg/switches/any-off") ? 0 : 1;
     /* the frame-rate lock at once, and the game's frame rate read again (a change retimes the limiter) */
     live_step();
     {
@@ -2400,7 +2412,7 @@ static void start_present_thread(void)
         ai.commandBufferCount = ES_RING;
         g_es_cmds_ok = g_vkdevice && g_pool && vkAllocateCommandBuffers(g_vkdevice, &ai, g_es_cmds) == VK_SUCCESS;
         g_es_marker = (volatile uint32_t *)((volatile uint8_t *)g_label + 192);
-        if (g_es_cmds_ok)
+        if (g_es_cmds_ok && !any_game()) /* any game: GTA VI's PSSR GOT slots are not there */
             es_install();
         else
             flog("/data/ps5-fg/logs/ps5-worker.txt", "early snapshot: no command buffers - off\n");

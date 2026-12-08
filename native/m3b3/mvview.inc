@@ -543,6 +543,8 @@ static void mvview_init(VkDevice device, VmaAllocator allocator)
 static bool g_mv_arm_pending = false; /* the worker takes the misses baseline at its next look (it sees the counter) */
 static void mvview_poll(void)
 {
+    if (any_game())
+        return; /* any game: no upscaler hook (nor GTA VI's live upscale / LOD bias) */
     const bool want = sw_on("/data/ps5-fg/switches/mv-capture");
     if (want && !g_mv_flag_seen && g_mv_ready)
     {

@@ -230,8 +230,14 @@ static void *test_worker(void *arg)
 #include <cstring>
 
 #define GAME_BASE          0x400000ull          /* eboot image base (M0a; stable across launches) */
-#define REG_STRUCT_ADDR    (GAME_BASE + 0xe7c6000) /* m2r reghook's reg_shared (VA_DATA) */
-#define SETFLIP_GOT_ADDR   (GAME_BASE + 0xa3eb6c0) /* sceAgcDcbSetFlip GOT (VADDR 0xa3eb6c0; runtime 0xa7eb6c0 per the payload logs) */
+/* ANY GAME (native/any, 2026-12-07): with alloc_shared's any_mode set, the game is not GTA VI - the places below are the
+ * ones anyprobe learned for it (module_start reads them), and the GTA-only parts stay off (any_game()). */
+static uint64_t g_any_mode = 0, g_any_setflip_got = 0, g_any_submitdcb_got = 0, g_any_reg = 0, g_any_pad_got = 0,
+                g_any_image_end = 0;
+static inline bool any_game(void) { return g_any_mode != 0; }
+#define REG_STRUCT_ADDR    (g_any_mode ? g_any_reg : GAME_BASE + 0xe7c6000) /* m2r reghook's reg_shared (VA_DATA) */
+#define SETFLIP_GOT_ADDR   (g_any_mode ? g_any_setflip_got : GAME_BASE + 0xa3eb6c0) /* sceAgcDcbSetFlip GOT (VADDR 0xa3eb6c0; runtime 0xa7eb6c0 per the payload logs) */
+#define GAME_IMAGE_END     (g_any_mode ? g_any_image_end : GAME_BASE + 0xe7c8000ull)
 #define BUF_BYTES_EXPECTED 33423360ull          /* 3840 * 2176 * 4 (M2a pitch/aligned height) */
 
 extern "C" int32_t sceVideoOutSubmitFlip(int32_t handle, int32_t bufferIndex, int32_t flipMode, int64_t flipArg);
@@ -349,7 +355,7 @@ static inline uint64_t tsc(void)
 /* sceAgcDriverSubmitDcb's GOT slot (NID UglJIZjGssM), on the same page as SetFlip's: dcbprobe.inc's hook goes in with
  * the flip hook, in the one RELRO lift (a second lift at runtime faulted, run 191246). It only forwards unless the
  * probe is capturing. */
-#define SUBMITDCB_GOT_ADDR (GAME_BASE + 0xa3eb480)
+#define SUBMITDCB_GOT_ADDR (g_any_mode ? g_any_submitdcb_got : GAME_BASE + 0xa3eb480)
 /* the build switches (G6_MVVIEW below): the header is included again before loop_label.inc (identical defines); without
  * this the #if G6_MVVIEW blocks here were compiled out silently and the hook never went in (probes 2 and 4) */
 #include "g6_build_config.h"
@@ -372,7 +378,7 @@ static bool write_setflip_got(uint64_t value)
 #if G6_MVVIEW
     /* the SubmitDcb hook, only if its slot holds a resolved system function (not an eboot lazy stub) and is on the
      * page just made writable */
-    if ((SUBMITDCB_GOT_ADDR & ~0x3fffull) == page)
+    if (!any_game() && (SUBMITDCB_GOT_ADDR & ~0x3fffull) == page) /* any game: no dcbprobe */
     {
         /* the slot is right only if it holds what this module's own import of sceAgcDriverSubmitDcb resolved to - or
          * nothing yet: probe 3's census found it resolved to exactly that later in the same session (it is bound after
@@ -1573,6 +1579,15 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
     /* The threadblob calls the entry as `entry(s)` (one arg), so the shared struct
      * arrives in rdi = argc, not in rsi = argp. Read it from argc. */
     const struct alloc_shared *sh = (const struct alloc_shared *)(uintptr_t)argc;
+    if (sh && sh->any_mode)
+    {
+        g_any_mode = sh->any_mode;
+        g_any_setflip_got = sh->any_setflip_got;
+        g_any_submitdcb_got = sh->any_submitdcb_got;
+        g_any_reg = sh->any_reg_struct;
+        g_any_pad_got = sh->any_pad_got;
+        g_any_image_end = sh->any_image_end;
+    }
 #ifdef G6_HAS_MENU
     g_menu_ash = sh; /* the stats overlay's sensor functions (menu.inc) */
 #endif
@@ -2264,7 +2279,8 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
         start_present_thread();
 #endif
 #if G6_MVVIEW
-        mvview_init(device, allocator); /* the motion-vector view (mvview.inc, inline loop only) */
+        if (!any_game()) /* any game: no upscaler of GTA VI's to hook - LSFG only */
+            mvview_init(device, allocator); /* the motion-vector view (mvview.inc, inline loop only) */
 #endif
 #if G6_MVFG
         /* motion-vector frame generation (mvfg.inc), the default unless /data/ps5-fg/switches/lsfg. Its pipelines are built on
@@ -2296,7 +2312,8 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
 #endif
 #ifdef G6_HAS_MENU
         menu_alloc_vma(allocator); /* the in-game menu's canvas + pictures (menu.inc), from the driver's pool */
-        fm_alloc_vma(allocator);   /* the FM radio mod's buffers + block, if it is installed (fmradio.inc) */
+        if (!any_game())
+            fm_alloc_vma(allocator);   /* the FM radio mod's buffers + block, if it is installed (fmradio.inc) */
 #endif
 #if G6_FSR3
         fsr3_defer(device, allocator); /* FSR 3.1 (fsr3.inc): built on the worker when first selected, not here */
@@ -2314,7 +2331,7 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
          * GPU packets + descriptor tables land in /data for offline analysis */
         (void)setenv("PS5VK_HANG_DUMP", PS5FG_LOG_DIR "/ps5-hang", 1);
         const uint64_t orig = sh ? sh->orig_setflip : 0;
-        if (!orig || (orig >= GAME_BASE && orig < GAME_BASE + 0xe7c8000))
+        if (!orig || (orig >= GAME_BASE && orig < GAME_IMAGE_END))
             return 16; /* the original must be a libSceAgc function */
         g_orig_setflip = orig;
         if (!write_setflip_got((uint64_t)(uintptr_t)&flip_hook))

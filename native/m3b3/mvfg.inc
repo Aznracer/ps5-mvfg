@@ -1233,7 +1233,7 @@ static void mvfg_poll(void)
                 __atomic_store_n(&g_uiauto_lock, 0, __ATOMIC_RELEASE);
             }
         }
-        const bool want = !sw_on("/data/ps5-fg/switches/nouimask");
+        const bool want = !any_game() && !sw_on("/data/ps5-fg/switches/nouimask"); /* any game: GTA VI's UI layer is not there */
         const uint64_t base = ((uint64_t)(g_mv_ui_words[1] & 0xffu) << 32 | g_mv_ui_words[0]) << 8;
         void *start = nullptr, *end = nullptr;
         uint32_t prot = 0;
@@ -1470,13 +1470,13 @@ static void mvfg_poll(void)
     /* the generator: MOTION by default (2026-11-30: testers without the old opt-in flag were all on LSFG in SDR);
      * /data/ps5-fg/switches/lsfg picks LSFG (the menu's Generator row writes it). The old /data/ps5-fg/switches/mvfg flag only ever meant
      * MOTION, which is now the default anyway. */
-    const bool mvfg_flag = !sw_on("/data/ps5-fg/switches/lsfg");
+    const bool mvfg_flag = !any_game() && !sw_on("/data/ps5-fg/switches/lsfg"); /* any game: LSFG only (no motion vectors) */
 #if G6_FSR3
     /* MOTION is off only while FSR3 actually runs: selected but not built (yet), or failed to build, MOTION stays on -
      * falling through to LSFG instead brought back its green frames in HDR (fsr3.inc polls first, fsr3_active) */
     const bool fsr3_on = fsr3_active();
 #endif
-    const bool lsfg_hdr = sw_on("/data/ps5-fg/switches/lsfg-hdr"); /* opt-in */
+    const bool lsfg_hdr = any_game() || sw_on("/data/ps5-fg/switches/lsfg-hdr"); /* opt-in (any game: on, LSFG is all it has) */
     if (lsfg_hdr != g_fg_lsfg_hdr)
     {
         g_fg_lsfg_hdr = lsfg_hdr;
@@ -1485,7 +1485,7 @@ static void mvfg_poll(void)
                       : "off (HDR selects mvfg by itself)");
     }
 #if G6_FSR3
-    const bool want = !fsr3_on && g_fg_ready && (mvfg_flag || (g_fg_hdr && (!g_fg_lsfg_hdr || lsfg_hdr_unavailable())));
+    const bool want = !any_game() && !fsr3_on && g_fg_ready && (mvfg_flag || (g_fg_hdr && (!g_fg_lsfg_hdr || lsfg_hdr_unavailable())));
 #else
     const bool want = g_fg_ready && (mvfg_flag || (g_fg_hdr && (!g_fg_lsfg_hdr || lsfg_hdr_unavailable())));
 #endif

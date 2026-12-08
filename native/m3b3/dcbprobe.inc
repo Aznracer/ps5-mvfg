@@ -1019,6 +1019,8 @@ static uint64_t dcbp_submit_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d,
  * apply can be the previous frame's, and the frame's post-processing and UI are not submitted yet) */
 static void dcbp_at_flip(uint64_t cb, uint64_t handle, uint64_t index)
 {
+    if (any_game())
+        return; /* any game: GTA VI's UI-layer discovery and dumps stay off */
     if (__atomic_load_n(&g_uiauto_state, __ATOMIC_ACQUIRE) == 0 && __atomic_load_n(&g_dcbp_state, __ATOMIC_ACQUIRE) == 0)
     {
         const uint32_t fl = ++g_uiauto_flips;
@@ -1294,6 +1296,8 @@ static void dcbp_ui_scan(void)
 /* with the live switches (the worker): arm on the switch, write the dump once it is captured */
 static void dcbp_poll(void)
 {
+    if (any_game())
+        return;
     thunt_poll();
     /* the cached switch (no /data I/O on the worker); cleared through the cache, the housekeeping thread removes it */
     if (g_dcbp_state == 0 && sw_on(DCBP_FLAG))
