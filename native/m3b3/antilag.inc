@@ -225,14 +225,15 @@ static void antilag_on_pad_pre(int32_t handle, bool menu_open)
 
 static void antilag_poll(void)
 {
-    const bool on = sw_on("/data/ps5-fg/switches/antilag");
+    char path[64];
+    snprintf(path, sizeof(path), "/data/ps5-fg/switches/%s", antilag_flag());
+    const bool on = sw_on(path);
     if (on != g_al_prev_on)
     {
         g_al_prev_on = on;
         g_al_extra_margin_ns = 0;
         __atomic_store_n(&g_al_on, on, __ATOMIC_RELEASE);
-        flog("/data/ps5-fg/logs/ps5-worker.txt", "antilag: %s (analytical v3, /data/ps5-fg/switches/antilag)\n",
-             on ? "ON" : "off");
+        flog("/data/ps5-fg/logs/ps5-worker.txt", "antilag: %s (analytical v3, %s)\n", on ? "ON" : "off", path);
     }
 }
 

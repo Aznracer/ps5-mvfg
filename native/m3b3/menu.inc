@@ -1074,7 +1074,7 @@ static void menu_read_values(void)
     g_ival[IT_UIMASK] = flag_on("nouimask") ? UIM_OFF : flag_on("uimaskdebug") ? UIM_SHOW : UIM_ON;
     g_ival[IT_FLOW] = flag_on("flow100") ? 3 : flag_on("flow75") ? 2 : flag_on("flow50") ? 1 : 0;
     g_ival[IT_LSFGHDR] = flag_on("lsfg-hdr") ? 1 : 0;
-    g_ival[IT_ANTILAG] = flag_on("antilag") ? 1 : 0;
+    g_ival[IT_ANTILAG] = flag_on(antilag_flag()) ? 1 : 0; /* any game: per game */
     g_ival[IT_ULKEEP] = flag_on("upscale-keep") ? 1 : 0;
     g_ival[IT_TIMING] = flag_on("late") ? 1 : 0;
     g_ival[IT_GRAPH] = flag_on("graph") ? 1 : 0;
@@ -1186,7 +1186,7 @@ static void menu_write_switches(void)
     flag_set("flow75", g_ival[IT_FLOW] == 2);
     flag_set("flow100", g_ival[IT_FLOW] == 3);
     flag_set("lsfg-hdr", g_ival[IT_LSFGHDR] == 1);
-    flag_set("antilag", g_ival[IT_ANTILAG] == 1); /* live: antilag_poll reads /data/ps5-fg/switches/antilag */
+    flag_set(antilag_flag(), g_ival[IT_ANTILAG] == 1); /* live: antilag_poll reads /data/ps5-fg/switches/antilag */
     flag_set("upscale-keep", g_ival[IT_ULKEEP] == 1); /* read at the next launch (ul_start_native) */
     flag_set("late", g_ival[IT_TIMING] == 1);     /* live: early_poll reads /data/ps5-fg/switches/late */
     flag_set("stats", (g_ival[IT_OVERLAY] & OVL_STATS) != 0); /* at once (the menu thread follows the value) */

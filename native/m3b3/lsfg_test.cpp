@@ -237,6 +237,16 @@ static uint64_t g_any_mode = 0, g_any_setflip_got = 0, g_any_submitdcb_got = 0, 
 static inline bool any_game(void) { return g_any_mode != 0; }
 #define REG_STRUCT_ADDR    (g_any_mode ? g_any_reg : GAME_BASE + 0xe7c6000) /* m2r reghook's reg_shared (VA_DATA) */
 #define SETFLIP_GOT_ADDR   (g_any_mode ? g_any_setflip_got : GAME_BASE + 0xa3eb6c0) /* sceAgcDcbSetFlip GOT (VADDR 0xa3eb6c0; runtime 0xa7eb6c0 per the payload logs) */
+static char g_any_title[16] = {0}; /* any game: its title ID (per-game switches) */
+/* anti-lag's switch: GTA VI's own, or one per game (any game: antilag-<title ID>, off unless set) */
+static const char *antilag_flag(void)
+{
+    static char name[32];
+    if (!g_any_mode || !g_any_title[0])
+        return "antilag";
+    snprintf(name, sizeof(name), "antilag-%s", g_any_title);
+    return name;
+}
 static bool g_any_no120 = false; /* the loader asked for no 120 Hz output this run */
 #define GAME_IMAGE_END     (g_any_mode ? g_any_image_end : GAME_BASE + 0xe7c8000ull)
 #define BUF_BYTES_EXPECTED 33423360ull          /* 3840 * 2176 * 4 (M2a pitch/aligned height) */
@@ -1593,6 +1603,8 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
         g_any_reg = sh->any_reg_struct;
         g_any_pad_got = sh->any_pad_got;
         g_any_image_end = sh->any_image_end;
+        memcpy(g_any_title, sh->any_title, 10);
+        g_any_title[10] = 0;
         g_any_no120 = sh->any_no120 != 0;
     }
 #ifdef G6_HAS_MENU
