@@ -36,6 +36,16 @@
 #include "any_cfg.h"
 #include "cfghook_blob.h"
 #include <signal.h>
+#include <pthread.h>
+
+/* the stats overlay's readings (the game process may not read the sensors): this payload reads them while the game runs.
+ * The GTA VI auto-launcher's lock is not looked at: it only reads them for GTA VI. */
+static pid_t lock_owner(const char *path, int *verified) {
+    (void)path;
+    (void)verified;
+    return 0;
+}
+#include "../one/sensors.inc"
 
 struct any_game g_any;
 int m2inj_main(void);
@@ -526,5 +536,33 @@ int main(void) {
     report_cfg(pid);
     out("anyfg: done (module %d: %s). Report: %s; the module's own logs: /data/ps5-fg/logs/ps5-worker.txt\n", m,
         m == 0 ? "loaded" : "NOT loaded", LOG_PATH);
-    return m;
+    if (m != 0)
+        return m;
+    /* stay while the game runs: CPU / GPU temperature, CPU use, GPU clock, fan and power for the stats overlay */
+    out("stats overlay: this payload stays and reads the sensors until the game closes (this connection ends now)\n");
+    fflush(stdout);
+    signal(SIGPIPE, SIG_IGN);
+    {
+        const int nul = open("/dev/null", O_RDWR);
+        if (nul >= 0) {
+            dup2(nul, 0), dup2(nul, 1), dup2(nul, 2);
+            if (nul > 2)
+                close(nul);
+        }
+    }
+    sensors_resolve();
+    int logged = 0;
+    while (kill(pid, 0) == 0 && stopped_state(pid) >= 0) {
+        sleep_ms(1000);
+        if (!sensors_wanted()) {
+            sensors_reset();
+            continue;
+        }
+        char diag[384];
+        sensors_sample(diag, sizeof(diag));
+        if (logged++ == 2)
+            out("sensors: %s", diag);
+    }
+    out("stats overlay: the game closed, the sensor readings stop\n");
+    return 0;
 }
