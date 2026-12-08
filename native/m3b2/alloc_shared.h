@@ -98,4 +98,5 @@ struct alloc_shared {
     uint64_t any_pad_got;       /* scePadReadState's GOT slot (0 = not learned: no menu by the pad) */
     uint64_t any_image_end;     /* the game image's end */
     char any_title[16];
+    uint64_t any_no120; /* 1 = no 120 Hz output for this run (the loader built without it, or any-60hz) */
 };

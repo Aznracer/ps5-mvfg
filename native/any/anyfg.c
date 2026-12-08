@@ -175,7 +175,7 @@ static int set_ptr(pid_t pid, uintptr_t at, uint64_t v) {
  * title id in struct proc); set the two bits there right at launch, before the game opens its video output. The value
  * found there must equal the game's own param.json attribute3, or nothing is written. */
 static void set_hfr(pid_t pid, const char *title) {
-    if (access("/data/ps5-fg/switches/any-60hz", F_OK) == 0)
+    if (!any_want120())
         return;
     static const char *const fmt[] = {"/system_ex/app/%s/sce_sys/param.json", "/user/app/%s/sce_sys/param.json"};
     static char js[65536];
@@ -299,8 +299,7 @@ static void install_cfg(pid_t pid) {
     struct any_cfg c;
     memset(&c, 0, sizeof(c));
     c.magic = 1;
-    struct stat st;
-    c.want120 = stat("/data/ps5-fg/switches/any-60hz", &st) != 0;
+    c.want120 = any_want120();
     const uintptr_t at = base + g_any.data_reg + 0x1900, code = base + g_any.cave_thread + 0xd00;
     uint8_t blob[512];
     memcpy(blob, cfghook_blob, cfghook_blob_len);

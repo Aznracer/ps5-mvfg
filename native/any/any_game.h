@@ -19,3 +19,14 @@ struct any_game {
     uintptr_t data_reg, data_alloc; uintptr_t dcc_data, dcc_meta;       /* reg_shared, alloc_shared (0x1000 each, the .bss tail) */
 };
 extern struct any_game g_any;
+
+#include <unistd.h>
+/* 120 Hz output for this run: not in the ANY_NO120 build, nor with /data/ps5-fg/switches/any-60hz */
+static inline int any_want120(void)
+{
+#ifdef ANY_NO120
+    return 0;
+#else
+    return access("/data/ps5-fg/switches/any-60hz", F_OK) != 0;
+#endif
+}

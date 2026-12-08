@@ -1051,7 +1051,7 @@ static int menu_mode_from_switches(void)
 static bool menu_hz_wanted(void)
 {
     if (any_game())
-        return !flag_on("any-60hz");
+        return !flag_on("any-60hz") && !g_any_no120;
     const int m = g_ival[IT_MODE];
     return m == MODE_OTHER ? flag_on("patch-120hz") : m == MODE_40_120 || m == MODE_60_120;
 }
@@ -1275,7 +1275,7 @@ static void menu_hz_bringup(int32_t handle)
     g_hz_handle = handle;
     bool want = flag_on("patch-120hz");
     if (any_game())
-        want = !flag_on("any-60hz"); /* any game: 120 Hz output when the screen offers it (60 -> 120) */
+        want = !flag_on("any-60hz") && !g_any_no120; /* any game: 120 Hz output when the screen offers it */
     g_hz_applied = want ? 1 : 0;
     if (menu_hz_apply(handle, want, "bring-up"))
     {

@@ -39,7 +39,6 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
         c->set = set_index, c->start = start_index, c->count = count;
         for (int i = 0; i < 8; i++) {
             c->attr[i] = attr ? ((const volatile uint64_t *)(uintptr_t)attr)[i] : 0;
-            c->rec[i] = buffers && (uint64_t)i < count * 4 ? ((const volatile uint64_t *)(uintptr_t)buffers)[i] : 0;
         }
     }
     /* any game: display buffers with a metadata plane (DCC compressed scan-out, Ghost of Yotei). Ours get the same
@@ -119,14 +118,30 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
         typedef int32_t (*alloc_t)(int64_t, int64_t, uint64_t, uint64_t, int32_t, int64_t *);
         typedef int32_t (*map_t)(void **, uint64_t, int32_t, int32_t, int64_t, uint64_t);
         uint64_t n = s->nbuf > 6 ? 6 : s->nbuf;
+#ifdef REG_ANY
+        const uint64_t bytes = s->dcc == 1 ? s->dcc_alloc : s->buf_bytes;
+        /* DCC games (Ghost of Yotei): ours at the top of direct memory, not in the middle of the free run the game
+         * takes its large blocks from later (with ours at the bottom of it the game ended within seconds) */
+        int64_t from = 0;
+        if (s->dcc == 1 && s->fn_dms) {
+            const int64_t dms = ((int64_t (*)(void))s->fn_dms)();
+            from = (dms - (int64_t)(n * bytes) - 0x400000) & ~INT64_C(0x1fffff);
+            if (from < 0)
+                from = 0;
+        }
+        s->top_use = (uint64_t)from;
+#else
+        const uint64_t bytes = s->buf_bytes;
+#endif
         for (uint64_t i = 0; i < n; i++) {
             int64_t phys = 0;
 #ifdef REG_ANY
-            const uint64_t bytes = s->dcc == 1 ? s->dcc_alloc : s->buf_bytes;
+            s->alloc_rc[i] = ((alloc_t)s->fn_alloc)(from, 0x380000000LL, bytes, 0x20000, 12, &phys);
+            if (s->alloc_rc[i] != 0 && from) /* the top is taken: anywhere, as before */
+                s->alloc_rc[i] = ((alloc_t)s->fn_alloc)(0, 0x380000000LL, bytes, 0x20000, 12, &phys);
 #else
-            const uint64_t bytes = s->buf_bytes;
-#endif
             s->alloc_rc[i] = ((alloc_t)s->fn_alloc)(0, 0x380000000LL, bytes, 0x20000, 12, &phys);
+#endif
             s->buf_phys[i] = (uint64_t)phys;
             if (s->alloc_rc[i] == 0) {
                 void *v = 0;

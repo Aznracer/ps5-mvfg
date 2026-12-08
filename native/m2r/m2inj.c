@@ -397,7 +397,7 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
     s.fn_release = lib_sym(pid, kl, 3, "sceKernelReleaseDirectMemory");
     s.resv_release_rc = -111;
     s.vo_sup_rc = s.vo_cfg_rc = -111;
-    if (access("/data/ps5-fg/switches/any-60hz", F_OK) != 0) {
+    if (any_want120()) {
         const char *const vl[] = {"libSceVideoOut.sprx"};
         s.fn_vo_sup = lib_sym(pid, vl, 1, "sceVideoOutIsOutputSupported");
         s.fn_vo_cfg = lib_sym(pid, vl, 1, "sceVideoOutConfigureOutput");
@@ -544,7 +544,7 @@ int main(void) {
             break;
 #ifdef ANY_GAME
         /* the video library may not be loaded yet when the hook went in: resolve it while the game starts up */
-        if (!s.fn_vo_cfg && s.vo_cfg_rc == -111 && access("/data/ps5-fg/switches/any-60hz", F_OK) != 0) {
+        if (!s.fn_vo_cfg && s.vo_cfg_rc == -111 && any_want120()) {
             const char *const vl[] = {"libSceVideoOut.sprx"};
             const uint64_t fv[2] = {lib_sym(hooked, vl, 1, "sceVideoOutIsOutputSupported"),
                                     lib_sym(hooked, vl, 1, "sceVideoOutConfigureOutput")};

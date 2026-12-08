@@ -602,6 +602,7 @@ dyn_done:
     s.any_pad_got = g_any.pad_got ? base + g_any.pad_got : 0;
     s.any_image_end = base + g_any.image_end;
     memcpy(s.any_title, g_any.title, 10);
+    s.any_no120 = !any_want120();
 #endif
     /* the module writes its own marker; open/write/close fn pointers are not used by module_start */
     s.fn_open = 0;
