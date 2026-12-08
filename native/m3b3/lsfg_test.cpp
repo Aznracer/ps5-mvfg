@@ -266,6 +266,7 @@ static const char *antilag_flag(void)
     return name;
 }
 static bool g_any_no120 = false; /* the loader asked for no 120 Hz output this run */
+static bool g_any_safe = false;  /* any game: a safe start (crash recovery) - no anti-lag, no sharpening */
 #define GAME_IMAGE_END     (g_any_mode ? g_any_image_end : GAME_BASE + 0xe7c8000ull)
 #define BUF_BYTES_EXPECTED 33423360ull          /* 3840 * 2176 * 4 (M2a pitch/aligned height) */
 
@@ -1624,6 +1625,7 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
         memcpy(g_any_title, sh->any_title, 10);
         g_any_title[10] = 0;
         g_any_no120 = sh->any_no120 != 0;
+        g_any_safe = sh->any_safe != 0;
     }
 #ifdef G6_HAS_MENU
     g_menu_ash = sh; /* the stats overlay's sensor functions (menu.inc) */

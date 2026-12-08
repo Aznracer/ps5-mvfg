@@ -425,12 +425,18 @@ static void post_rcas_defer(VkDevice device, VmaAllocator allocator)
 }
 static void post_rcas_poll(void)
 {
-    const int rcas = sw_on("/data/ps5-fg/switches/rcas-high") ? 3
-                   : sw_on("/data/ps5-fg/switches/rcas-med") ? 2
-                   : sw_on("/data/ps5-fg/switches/rcas-low") ? 1 : 0;
-    const int color = sw_on("/data/ps5-fg/switches/color-cinema") ? 3
-                    : sw_on("/data/ps5-fg/switches/color-vivid") ? 2
-                    : sw_on("/data/ps5-fg/switches/color-subtle") ? 1 : 0;
+    /* any game: its own (rcas-low-<title ID> ...: the menu's rows there), none in a safe start (crash recovery) */
+    const bool ag = any_game();
+#define PR_SW(n) (ag ? any_sw(n) : "/data/ps5-fg/switches/" n)
+    const int rcas = ag && g_any_safe ? 0
+                     : sw_on(PR_SW("rcas-high")) ? 3
+                     : sw_on(PR_SW("rcas-med")) ? 2
+                     : sw_on(PR_SW("rcas-low")) ? 1 : 0;
+    const int color = ag && g_any_safe ? 0
+                      : sw_on(PR_SW("color-cinema")) ? 3
+                      : sw_on(PR_SW("color-vivid")) ? 2
+                      : sw_on(PR_SW("color-subtle")) ? 1 : 0;
+#undef PR_SW
     if ((rcas || color) && !g_post_tried && g_post_dev != VK_NULL_HANDLE)
     {
         g_post_tried = true;

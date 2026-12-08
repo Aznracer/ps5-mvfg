@@ -227,7 +227,7 @@ static void antilag_poll(void)
 {
     char path[64];
     snprintf(path, sizeof(path), "/data/ps5-fg/switches/%s", antilag_flag());
-    const bool on = sw_on(path);
+    const bool on = sw_on(path) && !g_any_safe; /* any game, a safe start: off */
     if (on != g_al_prev_on)
     {
         g_al_prev_on = on;

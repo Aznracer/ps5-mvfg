@@ -603,6 +603,7 @@ dyn_done:
     s.any_image_end = base + g_any.image_end;
     memcpy(s.any_title, g_any.title, 10);
     s.any_no120 = !any_want120();
+    s.any_safe = (uint64_t)g_any.safe;
 #endif
     /* the module writes its own marker; open/write/close fn pointers are not used by module_start */
     s.fn_open = 0;

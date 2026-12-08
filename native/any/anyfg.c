@@ -41,14 +41,37 @@
 #include <signal.h>
 #include <pthread.h>
 
-/* the stats overlay's readings (the game process may not read the sensors): this payload reads them while the game runs.
- * The GTA VI auto-launcher's lock is not looked at: it only reads them for GTA VI. */
-static pid_t lock_owner(const char *path, int *verified) {
-    (void)path;
-    (void)verified;
-    return 0;
-}
+/* the lock files and process names (native/one/locks.inc, shared with the GTA VI payload and its auto-launcher) */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#include "../one/locks.inc"
+#pragma clang diagnostic pop
+/* the stats overlay's readings (the game process may not read the sensors): this payload reads them while the game runs */
 #include "../one/sensors.inc"
+
+#define ANY_PROC_NAME "any-ps5-mvfg.elf"         /* this payload, as a payload manager lists it (anyauto finds it so) */
+#define ANY_ARMED_LOCK "/data/ps5-fg/state/any-armed.pid" /* ANY_AUTO: armed, waiting for a launch (native/any/anyauto.c) */
+#define GTA_TITLE "PPSA38500" /* GTA VI: its own payload and auto-launcher (native/one, native/auto) */
+#define RUN_LOG "/data/ps5-fg/logs/ps5-lsfg-run.txt" /* the module's counters: "flips=N gen=N ..." first */
+#define HEALTHY_GEN 300 /* generated frames that count as "running properly" (5-10 s) */
+
+/* on-screen notification (ps5-payload-sdk samples/hello_world, as native/auto/ps5fg_auto.c) */
+typedef struct notify_request {
+    char useless1[45];
+    char message[3075];
+} notify_request_t;
+int sceKernelSendNotificationRequest(int, notify_request_t *, size_t, int);
+static void notify(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void notify(const char *fmt, ...) {
+    notify_request_t req;
+    memset(&req, 0, sizeof(req));
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(req.message, sizeof(req.message), fmt, ap);
+    va_end(ap);
+    (void)sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+}
+
 
 struct any_game g_any;
 int m2inj_main(void);
@@ -56,6 +79,7 @@ extern int m2inj_wait_launch_s;
 int m3b3c_main(void);
 #ifndef ANY_WAIT_S
 #define ANY_WAIT_S 25 /* after the registration: the game past its start-up, drawing */
+#define ANY_WAIT_SAFE_S 60 /* a safe start (crash recovery): later, the game well into its own start-up */
 #endif
 
 #define LOG_PATH "/data/ps5-fg/logs/anyfg.txt"
@@ -438,12 +462,105 @@ static int load_game(const char *title, struct any_game *g) {
 }
 _Static_assert(sizeof(struct reg_shared) <= 0x1800, "reg_shared must end before the reservation record");
 _Static_assert(sizeof(struct any_resv) <= 0x80 && sizeof(struct any_cfg) <= 0x80, "the records (0x80 apart in the small layout)");
-/* games frame generation cannot fit in, and why (tested) */
-static const char *refused(const char *title) {
-    if (!strcmp(title, "PPSA26344")) /* Ghost of Yotei, 2026-12-07 */
-        return "it plans all of its memory (13792 of 13794 MiB): any memory taken for frame generation, or its largest "
-               "pool made smaller, ends the game";
+/* ---- game profiles: what is known about a game, applied by itself (2026-12-08). A refused game is left alone with
+ * its reason; a default Mode is set once, only while the player has picked none for that game (the menu's choice
+ * wins from then on: /data/ps5-fg/games/<title>.profile marks it applied); a longer wait loads frame generation
+ * later. New findings go here. ---- */
+struct any_profile {
+    const char *title, *name;
+    const char *refuse;   /* why frame generation cannot run in it, or NULL */
+    const char *mode;     /* its default Mode's switch (any-60hz: 30 -> 60, any-40, any-gens1), or NULL: AUTO */
+    int wait_s;           /* seconds from the display registration to loading frame generation; 0: ANY_WAIT_S */
+};
+static const struct any_profile PROFILES[] = {
+    {"PPSA32236", "Tokyo Xtreme Racer", NULL, NULL, 0},
+    {"PPSA01603", "Hogwarts Legacy", NULL, "any-60hz", 0}, /* swings between 30 and 60: a steady 30 -> 60 */
+    {"PPSA26344", "Ghost of Yotei",
+     "it plans all of its memory (13792 of 13794 MiB): any memory taken for frame generation, or its largest pool "
+     "made smaller, ends the game",
+     NULL, 0},
+};
+static const struct any_profile *profile_of(const char *title) {
+    for (size_t i = 0; i < sizeof(PROFILES) / sizeof(PROFILES[0]); i++)
+        if (!strcmp(PROFILES[i].title, title))
+            return &PROFILES[i];
     return NULL;
+}
+static const char *game_name(const char *title) {
+    const struct any_profile *p = profile_of(title);
+    return p ? p->name : title;
+}
+static int sw_exists(const char *name, const char *title) {
+    char p[96];
+    struct stat st;
+    snprintf(p, sizeof(p), "/data/ps5-fg/switches/%s-%s", name, title);
+    return stat(p, &st) == 0;
+}
+static void profile_apply(const char *title) {
+    const struct any_profile *p = profile_of(title);
+    if (!p || !p->mode)
+        return;
+    char mark[96];
+    struct stat st;
+    snprintf(mark, sizeof(mark), "/data/ps5-fg/games/%s.profile", title);
+    if (stat(mark, &st) == 0)
+        return; /* applied once already: the player's Mode stands */
+    if (!sw_exists("any-off", title) && !sw_exists("any-40", title) && !sw_exists("any-gens1", title) &&
+        !sw_exists("any-60hz", title)) {
+        char sw[96];
+        snprintf(sw, sizeof(sw), "/data/ps5-fg/switches/%s-%s", p->mode, title);
+        (void)mkdir("/data/ps5-fg/switches", 0777);
+        (void)mkdir(sw, 0777); /* a folder, as the menu writes */
+        out("profile: %s - Mode %s by default (the menu changes it)\n", p->name,
+            !strcmp(p->mode, "any-60hz") ? "30-60" : !strcmp(p->mode, "any-40") ? "40-120" : "60-120");
+    }
+    const int fd = open(mark, O_WRONLY | O_CREAT | O_TRUNC, 0777);
+    if (fd >= 0)
+        close(fd);
+}
+
+/* ---- crash recovery: /data/ps5-fg/games/<title>.state "fails=N" - starts in a row that never got frame generation
+ * running (HEALTHY_GEN generated frames). 1-2: the next start is a safe one (anti-lag and sharpening off for it, frame
+ * generation loaded later); 3: the game is left alone until the file is deleted (or the game learned again). ---- */
+#define ANY_MAX_FAILS 3
+static int fails_read(const char *title) {
+    char p[96], b[64] = {0};
+    snprintf(p, sizeof(p), "/data/ps5-fg/games/%s.state", title);
+    const int fd = open(p, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    const ssize_t n = read(fd, b, sizeof(b) - 1);
+    close(fd);
+    const char *f = n > 0 ? strstr(b, "fails=") : NULL;
+    return f ? atoi(f + 6) : 0;
+}
+static void fails_write(const char *title, int fails) {
+    char p[96], b[32];
+    snprintf(p, sizeof(p), "/data/ps5-fg/games/%s.state", title);
+    const int n = snprintf(b, sizeof(b), "fails=%d\n", fails);
+    const int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0777);
+    if (fd >= 0) {
+        (void)!write(fd, b, (size_t)n);
+        close(fd);
+    }
+}
+/* generated frames so far, from the module's run log (" gen=N" on its first line); -1: not there yet */
+static long run_generated(void) {
+    char b[1024] = {0};
+    const int fd = open(RUN_LOG, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    const ssize_t n = read(fd, b, sizeof(b) - 1);
+    close(fd);
+    if (n <= 0)
+        return -1;
+    const char *g = strstr(b, " gen=");
+    return g ? strtol(g + 5, NULL, 10) : -1;
+}
+/* games frame generation cannot fit in, and why (tested: PROFILES) */
+static const char *refused(const char *title) {
+    const struct any_profile *p = profile_of(title);
+    return p ? p->refuse : NULL;
 }
 static const char *check_game(const struct any_game *g) {
     if (refused(g->title))
@@ -507,58 +624,132 @@ static pid_t find_learned(char title[10]) {
     return found;
 }
 
-int main(void) {
-    raise_rights();
-    mkdir("/data/ps5-fg", 0777);
-    mkdir("/data/ps5-fg/logs", 0777);
-    const int fd = open(LOG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0777);
-    if (fd >= 0)
-        close(fd);
-    out("anyfg: frame generation for any learned game (LSFG), firmware %#x\n", kernel_get_fw_version());
-    {
-        struct stat st;
-        if (stat("/data/ps5-lsfg/Lossless.dll", &st) != 0)
-            out("WARNING: /data/ps5-lsfg/Lossless.dll is missing - LSFG needs your own copy there\n");
+/* real frames the module handled so far ("flips=N" starts the run log); -1: not there yet */
+static long run_flips(void) {
+    char b[256] = {0};
+    const int fd = open(RUN_LOG, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    const ssize_t n = read(fd, b, sizeof(b) - 1);
+    close(fd);
+    return n > 6 && !strncmp(b, "flips=", 6) ? strtol(b + 6, NULL, 10) : -1;
+}
+
+/* any game running (an eboot with a PPSA / CUSA title ID), but GTA VI (its own payload), or 0 */
+static pid_t find_any(char title[10]) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
+    size_t len = 0;
+    if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len == 0)
+        return 0;
+    len += len / 4;
+    uint8_t *buf = malloc(len);
+    if (!buf || sysctl(mib, 4, buf, &len, NULL, 0) != 0) {
+        free(buf);
+        return 0;
     }
-    list_games();
-    if (!g_ngames) {
-        out("no learned game: run anyprobe in the game first (/data/ps5-fg/games/<TITLE>.txt)\n");
-        return 1;
-    }
-    for (int i = 0; i < g_ngames; i++) {
-        struct any_game g;
-        const char *why = load_game(g_titles[i], &g) == 0 ? check_game(&g) : "its file cannot be read";
-        out("  learned: %s%s%s\n", g_titles[i], why ? " - cannot be used: " : "", why ? why : "");
-    }
-    char title[10];
-    if (find_learned(title) > 0) {
-        out("%s is running already: close it, send this again, then launch it (the hook must be in before the game "
-            "registers its display)\n",
-            title);
-        return 1;
-    }
-    /* a crash record, error, chain log or step marker of an earlier run must not be read as this run's */
-    {
-        static const char *const stale[] = {"ps5-lsfg-crash.txt", "ps5-lsfg-crash-raw.txt", "ps5-lsfg-err.txt",
-                                            "ps5-chain.txt", "ps5-lsfg-step.txt", "ps5-hang.txt"};
-        for (size_t i = 0; i < sizeof(stale) / sizeof(stale[0]); i++) {
-            char p[96];
-            snprintf(p, sizeof(p), "/data/ps5-fg/logs/%s", stale[i]);
-            (void)unlink(p);
+    pid_t found = 0;
+    for (uint8_t *p = buf; p + sizeof(int) <= buf + len && !found;) {
+        const struct kinfo_proc *ki = (const struct kinfo_proc *)p;
+        if (ki->ki_structsize <= 0)
+            break;
+        app_info_t ai;
+        memset(&ai, 0, sizeof(ai));
+        if (strstr(ki->ki_comm, "eboot") != NULL && sceKernelGetAppInfo(ki->ki_pid, &ai) == 0) {
+            const char *a = (const char *)&ai;
+            for (size_t o = 0; o + 9 <= sizeof(ai); o++)
+                if ((!memcmp(a + o, "PPSA", 4) || !memcmp(a + o, "CUSA", 4)) && a[o + 4] >= '0' && a[o + 4] <= '9') {
+                    if (memcmp(a + o, GTA_TITLE, 9) != 0) {
+                        memcpy(title, a + o, 9);
+                        title[9] = 0;
+                        found = ki->ki_pid;
+                    }
+                    break;
+                }
         }
+        p += ki->ki_structsize;
     }
-    out("now launch the game (waiting up to 2 minutes)\n");
-    pid_t pid = 0;
-    for (int i = 0; i < 120000 / 20 && (pid = find_learned(title)) <= 0; i++)
-        sleep_ms(20);
-    if (pid <= 0) {
-        out("no learned game was launched\n");
+    free(buf);
+    return found;
+}
+static void wait_exit(pid_t pid) {
+    while (kill(pid, 0) == 0 && stopped_state(pid) >= 0)
+        sleep_ms(1000);
+}
+/* the sender may be gone (the auto-launcher's socket, or nc stopped): no more output there */
+static void quiet_stdio(void) {
+    fflush(stdout);
+    const int nul = open("/dev/null", O_RDWR);
+    if (nul >= 0) {
+        dup2(nul, 0), dup2(nul, 1), dup2(nul, 2);
+        if (nul > 2)
+            close(nul);
+    }
+}
+
+/* learning a new game while it runs (ANY_AUTO): anyprobe.c, in this payload (part_anyprobe.c) */
+int anyprobe_main(void);
+static int learn_game(pid_t pid, const char *title) {
+    for (int t = 0; t < 6 && kill(pid, 0) == 0; t++) {
+        out("%s: learning it (read-only, try %d)\n", title, t + 1);
+        (void)anyprobe_main(); /* waits 20 s itself, then writes /data/ps5-fg/games/<title>.txt */
+        struct any_game g;
+        if (load_game(title, &g) == 0 && !check_game(&g))
+            return 0;
+        sleep_ms(10000); /* a slot not linked yet (the game still starting): again */
+    }
+    return -1;
+}
+
+static int g_auto = 0;
+/* one game, from its launch: refused, learned now, or frame generation */
+static int run_game(pid_t pid, const char *title) {
+    const struct any_profile *prof = profile_of(title);
+    const char *name = game_name(title);
+    if (prof && prof->refuse) {
+        out("%s (%s) is not supported: %s\n", name, title, prof->refuse);
+        if (g_auto)
+            notify("Frame generation: %s is not supported.\n%s.", name, prof->refuse);
         return 1;
     }
-    if (load_game(title, &g_any) != 0 || check_game(&g_any)) {
-        out("%s cannot be used: %s\n", title, check_game(&g_any) ? check_game(&g_any) : "its file cannot be read");
+    if (load_game(title, &g_any) != 0) {
+        if (!g_auto) {
+            out("%s is not learned: run ps5-fg-anylearn.elf in it first\n", title);
+            return 1;
+        }
+        notify("Frame generation: %s is new.\nLearning it while you play (read-only)...", name);
+        if (learn_game(pid, title) == 0) {
+            out("%s learned: frame generation from its next start\n", title);
+            notify("Frame generation: %s learned.\nClose it and start it again to play with frame generation.", name);
+            return 0;
+        }
+        out("%s could not be learned (see /data/ps5-fg/logs/anyprobe-%s.txt)\n", title, title);
+        if (kill(pid, 0) == 0)
+            notify("Frame generation: %s could not be learned.\nSee /data/ps5-fg/logs/anyprobe-%s.txt", name, title);
         return 1;
     }
+    const char *why = check_game(&g_any);
+    if (why) {
+        out("%s cannot be used: %s\n", title, why);
+        if (g_auto)
+            notify("Frame generation: %s cannot be used.\n%s.", name, why);
+        return 1;
+    }
+    const int fails = fails_read(title);
+    if (fails >= ANY_MAX_FAILS) {
+        out("%s: frame generation did not start %d times in a row - left alone (delete /data/ps5-fg/games/%s.state "
+            "to try again)\n", title, fails, title);
+        notify("Frame generation: %s skipped.\nIt did not start %d times in a row. Delete\n/data/ps5-fg/games/%s.state to "
+               "try again.", name, fails, title);
+        return 1;
+    }
+    g_any.safe = fails > 0;
+    if (g_any.safe) {
+        out("%s: the last start failed (%d in a row) - a safe start: anti-lag and sharpening off, loaded later\n", title,
+            fails);
+        notify("Frame generation: a safe start for %s.\nThe last one failed: anti-lag and sharpening off, loaded later.",
+               name);
+    }
+    profile_apply(title);
     out("%s launched (pid %d): registration PLT +%#lx GOT +%#lx; our code at +%#lx, data at +%#lx\n", title, (int)pid,
         (unsigned long)g_any.reg2_plt, (unsigned long)g_any.reg2_got, (unsigned long)g_any.cave_reg,
         (unsigned long)g_any.data_reg);
@@ -588,6 +779,7 @@ int main(void) {
             return 1;
         }
     }
+    fails_write(title, fails + 1); /* counted as a failed start until frame generation runs (HEALTHY_GEN) */
     (void)install_resv(pid);
     install_cfg(pid);
     m2inj_wait_launch_s = 30;
@@ -615,8 +807,9 @@ int main(void) {
             rv.released ? "given back at registration" : "not given back");
     }
     report_cfg(pid);
-    out("waiting %d s, then loading frame generation into %s\n", ANY_WAIT_S, title);
-    sleep_ms(ANY_WAIT_S * 1000L);
+    const int wait_s = g_any.safe ? ANY_WAIT_SAFE_S : prof && prof->wait_s ? prof->wait_s : ANY_WAIT_S;
+    out("waiting %d s, then loading frame generation into %s%s\n", wait_s, title, g_any.safe ? " (a safe start)" : "");
+    sleep_ms(wait_s * 1000L);
     const int m = m3b3c_main();
     report_cfg(pid);
     out("anyfg: done (module %d: %s). Report: %s; the module's own logs: /data/ps5-fg/logs/ps5-worker.txt\n", m,
@@ -625,20 +818,17 @@ int main(void) {
         return m;
     /* stay while the game runs: CPU / GPU temperature, CPU use, GPU clock, fan and power for the stats overlay */
     out("stats overlay: this payload stays and reads the sensors until the game closes (this connection ends now)\n");
-    fflush(stdout);
-    signal(SIGPIPE, SIG_IGN);
-    {
-        const int nul = open("/dev/null", O_RDWR);
-        if (nul >= 0) {
-            dup2(nul, 0), dup2(nul, 1), dup2(nul, 2);
-            if (nul > 2)
-                close(nul);
-        }
-    }
+    quiet_stdio();
     sensors_resolve();
-    int logged = 0;
+    int logged = 0, healthy = 0;
     while (kill(pid, 0) == 0 && stopped_state(pid) >= 0) {
         sleep_ms(1000);
+        /* frame generation running properly: the start counts as good (crash recovery) */
+        if (!healthy && (run_generated() >= HEALTHY_GEN || run_flips() >= 3 * HEALTHY_GEN)) {
+            healthy = 1;
+            fails_write(title, 0);
+            out("frame generation running in %s: its start counts as good\n", title);
+        }
         if (!sensors_wanted()) {
             sensors_reset();
             continue;
@@ -648,6 +838,87 @@ int main(void) {
         if (logged++ == 2)
             out("sensors: %s", diag);
     }
-    out("stats overlay: the game closed, the sensor readings stop\n");
+    out("stats overlay: the game closed, the sensor readings stop%s\n",
+        healthy ? "" : " (frame generation never ran properly: the next start of this game is a safe one)");
     return 0;
+}
+
+int main(void) {
+    raise_rights();
+    mkdir("/data/ps5-fg", 0777);
+    mkdir("/data/ps5-fg/logs", 0777);
+    mkdir("/data/ps5-fg/state", 0777);
+    mkdir("/data/ps5-fg/games", 0777);
+    proc_set_name(ANY_PROC_NAME);
+    signal(SIGPIPE, SIG_IGN); /* the sender may go at any time */
+    const int fd = open(LOG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0777);
+    if (fd >= 0)
+        close(fd);
+#ifdef ANY_AUTO
+    g_auto = 1;
+#endif
+    out("anyfg: frame generation for any game (LSFG)%s, firmware %#x\n", g_auto ? ", armed by the auto-launcher" : "",
+        kernel_get_fw_version());
+    {
+        struct stat st;
+        if (stat("/data/ps5-lsfg/Lossless.dll", &st) != 0) {
+            out("WARNING: /data/ps5-lsfg/Lossless.dll is missing - LSFG needs your own copy there\n");
+            if (g_auto)
+                notify("Frame generation: /data/ps5-lsfg/Lossless.dll is missing.\nLSFG needs your own copy there.");
+        }
+    }
+    list_games();
+    for (int i = 0; i < g_ngames; i++) {
+        struct any_game g;
+        const char *why = load_game(g_titles[i], &g) == 0 ? check_game(&g) : "its file cannot be read";
+        out("  learned: %s%s%s\n", g_titles[i], why ? " - cannot be used: " : "", why ? why : "");
+    }
+    char title[10] = {0};
+    pid_t pid = 0;
+    if (g_auto) {
+        lock_write(ANY_ARMED_LOCK);
+        out("waiting for a game launch (no time limit); a new game is learned while it runs, a learned one gets frame "
+            "generation\n");
+        quiet_stdio();
+        /* a game already running when this was armed: its display is set up already - wait for the next launch */
+        pid_t was = find_any(title);
+        while (was > 0 && kill(was, 0) == 0)
+            sleep_ms(500);
+        while ((pid = find_any(title)) <= 0)
+            sleep_ms(20);
+    } else {
+        if (!g_ngames) {
+            out("no learned game: run ps5-fg-anylearn.elf in the game first (/data/ps5-fg/games/<TITLE>.txt), or use the "
+                "auto-launcher (ps5-fg-anyauto.elf), which learns games by itself\n");
+            return 1;
+        }
+        if (find_learned(title) > 0) {
+            out("%s is running already: close it, send this again, then launch it (the hook must be in before the "
+                "game registers its display)\n", title);
+            return 1;
+        }
+        out("now launch the game (waiting up to 2 minutes)\n");
+        for (int i = 0; i < 120000 / 20 && (pid = find_learned(title)) <= 0; i++)
+            sleep_ms(20);
+        if (pid <= 0) {
+            out("no learned game was launched\n");
+            return 1;
+        }
+    }
+    /* a crash record, error, chain log or step marker of an earlier run must not be read as this run's */
+    {
+        static const char *const stale[] = {"ps5-lsfg-crash.txt", "ps5-lsfg-crash-raw.txt", "ps5-lsfg-err.txt",
+                                            "ps5-chain.txt", "ps5-lsfg-step.txt", "ps5-hang.txt", "ps5-lsfg-run.txt"};
+        for (size_t i = 0; i < sizeof(stale) / sizeof(stale[0]); i++) {
+            char p[96];
+            snprintf(p, sizeof(p), "/data/ps5-fg/logs/%s", stale[i]);
+            (void)unlink(p);
+        }
+    }
+    const int r = run_game(pid, title);
+    if (g_auto) {
+        wait_exit(pid); /* the auto-launcher arms again once the game has closed */
+        (void)unlink(ANY_ARMED_LOCK);
+    }
+    return r;
 }

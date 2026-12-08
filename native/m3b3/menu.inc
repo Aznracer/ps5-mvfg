@@ -769,6 +769,18 @@ static void menu_refresh(void)
                      : g_ival[IT_UPSCALER] == UPS_PSSR        ? MD_OUT_PSSR_HELP
                      : menu_ul_ready() && !menu_out_live() ? MD_OUT_NOLIVE_HELP
                                                               : MD_OUT_OFF_HELP;
+    s.any = any_game();
+    if (s.any && g_ival[IT_AMODE] == 0) /* AUTO: what it picked (loop_label_inline.inc am_poll) */
+    {
+        static char amh[2][160];
+        static int ai = 0;
+        char *h = amh[ai ^= 1];
+        static const char *const NOW[4] = {"measuring the game's frame rate", "60→120", "40→120", "30→60"};
+        const int st = g_am_state;
+        snprintf(h, sizeof(amh[0]), "From the game's own frame rate: now %s.\nPick a mode to keep it fixed. Applies at once.",
+                 NOW[st >= 0 && st <= 3 ? st : 0]);
+        s.amode_help = h;
+    }
     md_build_pages(s);
     g_menu_change++;
 }
@@ -1109,6 +1121,21 @@ static void menu_read_values(void)
             style = k;
     }
     g_menu_style = style < 0 ? MD_THEME_DEFAULT : style;
+    if (any_game()) /* any game: its own switches (any-*, ghostfix, rcas / color -<title ID>) */
+    {
+        g_ival[IT_AMODE] = flag_on(any_flag("any-off"))     ? 4
+                           : flag_on(any_flag("any-60hz"))  ? 3
+                           : flag_on(any_flag("any-gens1")) ? 2
+                           : flag_on(any_flag("any-40"))    ? 1
+                                                            : 0;
+        g_ival[IT_GHOST] = flag_on(any_flag("ghostfix-debug")) ? 2 : flag_on(any_flag("ghostfix")) ? 1 : 0;
+        g_ival[IT_RCAS] = flag_on(any_flag("rcas-high")) ? 3 : flag_on(any_flag("rcas-med")) ? 2 : flag_on(any_flag("rcas-low")) ? 1 : 0;
+        g_ival[IT_COLOR] = flag_on(any_flag("color-cinema"))   ? 3
+                           : flag_on(any_flag("color-vivid"))  ? 2
+                           : flag_on(any_flag("color-subtle")) ? 1
+                                                               : 0;
+        g_ival[IT_OVERLAY] = flag_on("stats") ? OVL_STATS : 0;
+    }
 }
 /* at launch: the XML patch list, the rows' values, the player's own presets */
 static void menu_read_switches(void)
@@ -1132,6 +1159,25 @@ static void menu_write_style(void)
 /* the worker: the switches from the rows' values (a row showing OTHER / MIXED leaves its switches alone) */
 static void menu_write_switches(void)
 {
+    if (any_game()) /* any game: only its own switches - GTA VI's are left as they are */
+    {
+        const int am = g_ival[IT_AMODE], gh = g_ival[IT_GHOST];
+        flag_set(any_flag("any-off"), am == 4);
+        flag_set(any_flag("any-60hz"), am == 3);
+        flag_set(any_flag("any-gens1"), am == 2);
+        flag_set(any_flag("any-40"), am == 1);
+        flag_set(any_flag("ghostfix"), gh >= 1);
+        flag_set(any_flag("ghostfix-debug"), gh == 2);
+        flag_set(any_flag("rcas-low"), g_ival[IT_RCAS] == 1);
+        flag_set(any_flag("rcas-med"), g_ival[IT_RCAS] == 2);
+        flag_set(any_flag("rcas-high"), g_ival[IT_RCAS] == 3);
+        flag_set(any_flag("color-subtle"), g_ival[IT_COLOR] == 1);
+        flag_set(any_flag("color-vivid"), g_ival[IT_COLOR] == 2);
+        flag_set(any_flag("color-cinema"), g_ival[IT_COLOR] == 3);
+        flag_set(antilag_flag(), g_ival[IT_ANTILAG] == 1);
+        flag_set("stats", (g_ival[IT_OVERLAY] & OVL_STATS) != 0);
+        return;
+    }
     const int mode = g_ival[IT_MODE];
     if (any_game())
     {

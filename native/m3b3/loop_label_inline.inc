@@ -620,6 +620,7 @@ __attribute__((target("avx2,clflushopt"))) static void frame_copy(void *dst, con
 
 #include "antilag.inc" /* Anti-Lag 2 / Reflex-style pre-input pacer (/data/ps5-fg/switches/antilag) */
 static void hitch_pad(uint64_t now); /* hitch.inc (TEST 5C): menu_pad_hook stamps the game's controller reads */
+static volatile int g_am_state = 0; /* any game, Mode AUTO: 0 measuring, 1 60 -> 120, 2 40 -> 120, 3 30 -> 60 */
 #include "menu.inc" /* the in-game menu: pad hook, the /data switches, blended into every shown frame while open */
 
 /* ---- spacing of the flips inside one block (VRR-safe, no switch) ----
@@ -1019,6 +1020,78 @@ static bool data_flag(const char *path)
 {
     return sw_on(path); /* the switch cache: measure_refresh also runs on the worker (menu.inc, a re-measure) */
 }
+/* ---- any game: Mode AUTO (2026-12-08) - no Mode picked for the game (none of any-off / -40 / -gens1 / -60hz-<title>):
+ * the game's own frame rate is measured with one generated frame (held at 60) after 8 s, over two 4 s windows, and
+ * the mode follows it: 55+ fps 60 -> 120, 36+ 40 -> 120, below that 30 -> 60. It only ever steps down after that: three
+ * windows in a row under 50 (60 -> 120) or 34 (40 -> 120). A 60 Hz screen: 30 -> 60. ---- */
+static uint64_t g_am_t0 = 0, g_am_f0 = 0, g_am_start = 0;
+static int g_am_low = 0, g_am_windows = 0;
+static double g_am_first = 0, g_am_fps = 0;
+static const char *const AM_NAMES[4] = {"measuring", "60 -> 120", "40 -> 120", "30 -> 60"};
+static bool am_auto(void)
+{
+    return any_game() && !sw_on(any_sw("any-off")) && !sw_on(any_sw("any-40")) && !sw_on(any_sw("any-gens1")) &&
+           !sw_on(any_sw("any-60hz"));
+}
+static void am_set(int st, double fps, const char *why)
+{
+    if (st == g_am_state)
+        return;
+    flog("/data/ps5-fg/logs/ps5-worker.txt", "auto mode: %s -> %s (the game at %.1f fps%s)\n", AM_NAMES[g_am_state],
+         AM_NAMES[st], fps, why);
+    g_am_state = st;
+    g_am_low = 0;
+}
+static void am_poll(double ohz)
+{
+    if (!am_auto())
+    {
+        g_am_t0 = 0;
+        return;
+    }
+    if (ohz > 1.0 && ohz < 100.0)
+    {
+        am_set(3, 0.0, ", a 60 Hz screen");
+        return;
+    }
+    if (g_am_state == 3)
+        return;
+    const uint64_t now = tsc();
+    if (!g_am_start)
+        g_am_start = now;
+    if (TSC_NS(g_am_start, now) < 8000000000ull || g_menu_open)
+    {
+        g_am_t0 = 0; /* settling, or the menu open: no window */
+        return;
+    }
+    if (!g_am_t0)
+    {
+        g_am_t0 = now, g_am_f0 = g_real_flips;
+        return;
+    }
+    const uint64_t ns = TSC_NS(g_am_t0, now);
+    if (ns < 4000000000ull)
+        return;
+    const double fps = (double)(g_real_flips - g_am_f0) * 1e9 / (double)ns;
+    g_am_t0 = now, g_am_f0 = g_real_flips, g_am_fps = fps;
+    if (g_am_state == 0)
+    {
+        if (++g_am_windows < 2)
+        {
+            g_am_first = fps;
+            return;
+        }
+        const double f = (fps + g_am_first) / 2.0;
+        am_set(f >= 55.0 ? 1 : f >= 36.0 ? 2 : 3, f, "");
+    }
+    else if ((g_am_state == 1 && fps < 50.0) || (g_am_state == 2 && fps < 34.0))
+    {
+        if (++g_am_low >= 3)
+            am_set(g_am_state == 1 && fps >= 36.0 ? 2 : 3, fps, ", lower for 12 s");
+    }
+    else
+        g_am_low = 0;
+}
 static void game_fps_read(void)
 {
     if (any_game())
@@ -1027,7 +1100,7 @@ static void game_fps_read(void)
          * at 30, one generated frame each - a steady 60 on screen for a game that wanders between 30 and 60, at once
          * (the output goes to 60 Hz at the next launch; at 120 Hz each frame is shown twice meanwhile) */
         g_game_step = 0;
-        if (data_flag(any_sw("any-60hz")))
+        if (data_flag(any_sw("any-60hz")) || (am_auto() && g_am_state == 3))
             g_game_fps = 30, g_game_fps_why = "another game, 30-60: held at 30, 60 on screen";
         else
             g_game_fps = 0, g_game_fps_why = "another game (not GTA VI): it paces itself - no cap of ours";
@@ -1255,9 +1328,16 @@ static void poll_live_switches(void)
     {
         /* 120 Hz output: 40 -> 120 (two generated frames, the game held at 40); /data/ps5-fg/switches/any-gens1: 60 -> 120 */
         const double ohz = g_vblank_ticks ? (double)g_tsc_hz / (double)g_vblank_ticks : 0.0;
-        want = sw_on(any_sw("any-off")) ? 0
-               : (ohz > 100.0 && !sw_on(any_sw("any-gens1")) && !sw_on(any_sw("any-60hz"))) ? 2
-                                                                                                                         : 1;
+        /* the Mode (per game): OFF, 30 -> 60, 60 -> 120, 40 -> 120 (two generated frames at 120 Hz), or AUTO (am_poll) */
+        am_poll(ohz);
+        if (sw_on(any_sw("any-off")))
+            want = 0;
+        else if (sw_on(any_sw("any-60hz")) || sw_on(any_sw("any-gens1")))
+            want = 1;
+        else if (sw_on(any_sw("any-40")))
+            want = ohz > 100.0 ? 2 : 1;
+        else
+            want = g_am_state == 2 && ohz > 100.0 ? 2 : 1;
     }
     /* the frame-rate lock at once, and the game's frame rate read again (a change retimes the limiter) */
     live_step();

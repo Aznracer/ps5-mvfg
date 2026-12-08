@@ -89,6 +89,8 @@ enum
     IT_PROGFX,   /* upscaling, a Pro (PSSR or, since V0.10 TEST 5I, GAME TAA): the base PS5's graphics preset (the default) or
                   * the Pro's own (/data/ps5-fg/switches/patch-ps5-preset-off: native/one/patches.inc leaves "ps5-preset" out,
                   * or the same 22 places of "ps5-preset-taa"; next launch) */
+    IT_AMODE,    /* any game: its Mode (AUTO / 40 -> 120 / 60 -> 120 / 30 -> 60 / OFF: any-*-<title ID>) */
+    IT_GHOST,    /* any game: the ghost fix (ghostfix-<title ID>, ghostfix-debug-<title ID>) */
     IT_COUNT
 };
 /* the rows' values (a row's last name, past the ones a press steps through, is shown only: switches set by hand that
@@ -269,7 +271,17 @@ static const md_item MD_IT[IT_COUNT] = {
     {"▤", "Frame time graph", 2, {"OFF", "ON"},
      "The time between frames on screen, live, in the stats\noverlay’s place. A spike is a stutter. Applies at once."},
     {"◈", "Graphics", 2, {"PS5", "PS5 PRO"}, ""}, /* help: MD_PROGFX_HELP (md_page_set) */
+    {"⚡", "Mode", 5, {"AUTO", "40→120", "60→120", "30→60", "OFF"}, ""}, /* any game; help: MD_AMODE_HELP */
+    {"◉", "Ghost fix", 3, {"OFF", "ON", "DEBUG"},
+     "Puts the real frame back where a generated one smears a\nstill subject (a head). DEBUG tints it. Applies at once."},
 };
+/* any game: the Mode row's help (AUTO's from md_state: what it picked) */
+static const char *const MD_AMODE_HELP[5] = {
+    "Picks the mode from the game's own frame rate after a\nfew seconds: 60+ 60→120, 40+ 40→120, else 30→60.",
+    "40 real fps, 2 generated after each: 120 Hz output.\nA 120 Hz screen. Applies at once.",
+    "60 real fps, 1 generated after each: 120 Hz output.\nA 120 Hz screen. Applies at once.",
+    "The game held at 30, 1 generated after each: 60 on\nscreen. 60 Hz output from the next launch.",
+    "No frame generation for this game: real frames only.\nApplies at once."};
 /* the Graphics row (a Pro): [the value], with PSSR / with GAME TAA (V0.10 TEST 5I, owner: "we should also allow pro
  * graphics when on taa": the TAA patch without the PS5 preset's 22 places, native/one/patches.inc gp_pro_taa_skip) */
 static const char *const MD_PROGFX_HELP[2] = {
@@ -334,6 +346,8 @@ struct md_state
     bool pro_pnat;   /* this launch runs PSSR at the game's own size (/data/ps5-fg/switches/patch-pssr-35-off; TEST 5I) */
     /* when set (menu.inc, with what runs now): the Upscaler and Render rows' help, the greyed Output row's help */
     const char *ups_help = nullptr, *render_help = nullptr, *out_off_help = nullptr;
+    bool any = false;                /* a game other than GTA VI: one page of the rows that work there */
+    const char *amode_help = nullptr; /* any game, Mode AUTO: what it picked now */
 };
 /* pages 0-2 and 4: the rows that apply now (md_build_pages), with the item each one is (page 3 is built in menu.inc) */
 static md_item g_md_rows[MD_PAGES][MD_MAX_ITEMS];
@@ -407,6 +421,13 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
             else if (pick == 2 && s.ups_help)
                 it.help = s.ups_help; /* GAME TAA: the sizes it runs at now */
         }
+        else if (id == IT_AMODE)
+            it.help = v == 0 && s.amode_help ? s.amode_help : MD_AMODE_HELP[v >= 0 && v <= 4 ? v : 0];
+        else if (id == IT_OVERLAY && s.any) /* the game's own counter is GTA VI's */
+        {
+            it.nvals = 2;
+            it.help = "STATS: fps, temperatures, clocks, fan, APU watts.\nApplies at once.";
+        }
         else if (id == IT_PROGFX) /* a Pro's Graphics row: with the upscaler picked for the next launch */
             it.help = (s.v[IT_TAAMODE] == 2 ? MD_PROGFX_TAA_HELP : MD_PROGFX_HELP)[v == 1 ? 1 : 0];
         g_md_rows[page][i] = it;
@@ -418,6 +439,15 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
  * LSFG in SDR, LSFG's rows show with LSFG, "LSFG in HDR" in HDR only) */
 static void md_build_pages(const md_state &s)
 {
+    if (s.any) /* any game: one page, the rows that work in any game (GTA VI's patches and upscaling are not there) */
+    {
+        static const int ANY[] = {IT_AMODE, IT_GHOST, IT_RCAS, IT_COLOR, IT_ANTILAG, IT_OVERLAY};
+        md_page_set(0, ANY, (int)(sizeof(ANY) / sizeof(ANY[0])), s);
+        md_page_set(1, ANY, 0, s);
+        md_page_set(2, ANY, 0, s);
+        md_page_set(4, ANY, 0, s);
+        return;
+    }
     static const int MAIN[] = {IT_PRESET, IT_MODE, IT_GEN, IT_RCAS, IT_COLOR, IT_TUNING, IT_UPSCALE, IT_PATCHES};
     /* no Launch resolution row (2026-12-04): the game launches at its own size and RENDER RESOLUTION (Upscaling)
      * picks the render live - live changes only go down from the launch size, so a lower launch only took sizes

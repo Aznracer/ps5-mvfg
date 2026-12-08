@@ -99,4 +99,5 @@ struct alloc_shared {
     uint64_t any_image_end;     /* the game image's end */
     char any_title[16];
     uint64_t any_no120; /* 1 = no 120 Hz output for this run (the loader built without it, or any-60hz) */
+    uint64_t any_safe;  /* 1 = a safe start (the last one failed): no anti-lag, no sharpening (native/any/anyfg.c) */
 };

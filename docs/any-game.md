@@ -7,19 +7,19 @@ in-game module into it. It is a work in progress: tested on a PS5 Pro, firmware 
 | Game | Title ID | State |
 |---|---|---|
 | Tokyo Xtreme Racer | PPSA32236 | Works: 40 → 120 and 60 → 120, HDR, 120 Hz, the stats overlay |
-| Hogwarts Legacy | PPSA01603 | Works with **anti-lag off** for it; best as **30 → 60** (the game swings between 30 and 60). Now and then it closes while frame generation starts: launch again. Ghost fix experimental |
+| Hogwarts Legacy | PPSA01603 | Works with **anti-lag off** for it; **30 → 60** by default (the game swings between 30 and 60). Now and then it closes while frame generation starts: the next start is a safe one. Ghost fix experimental |
 | Ghost of Yōtei | PPSA26344 | Refused: it plans all of its memory (13792 of 13794 MiB), so frame generation cannot fit |
 
 Only **LSFG** works outside GTA VI. MOTION and FSR3 need the game's motion vectors and depth, which are only read
-from GTA VI. Leave the menu's Generator row alone in other games: it is shared with GTA VI's setting.
+from GTA VI. In other games the menu shows only the rows that work there.
 
 ## What you need
 
 - A jailbroken PS5 or PS5 Pro with an ELF loader on port **9021** and the **Web File Manager** on port **8888**.
 - Your own `Lossless.dll` (Lossless Scaling 3.x) in `/data/ps5-lsfg/`, as for GTA VI's LSFG. It is never shipped.
 - From the release next to this branch:
-  - `ps5-fg-anylearn.elf` - learns a game (read-only)
-  - `ps5-fg-any.elf` - the loader
+  - `ps5-fg-anyauto.elf` - **the easy way**: the auto-launcher, sent once
+  - `ps5-fg-any.elf` and `ps5-fg-anylearn.elf` - the loader and the learner, sent by hand (steps 1 and 2)
   - `fg_switch.py`, `fg_logs5.py` - set a switch, read the logs (also in `native/any/tools`)
 
 The examples set `ps5ip` to the console's address first:
@@ -27,6 +27,30 @@ The examples set `ps5ip` to the console's address first:
 ```
 ps5ip=192.168.1.18
 ```
+
+## The easy way: the auto-launcher
+
+Send it once, with no game running (or add it to your payload manager's autoload):
+
+```
+nc $ps5ip 9021 < ps5-fg-anyauto.elf
+```
+
+It stays running and arms every game launch (GTA VI has its own auto-launcher and is left to it):
+
+- **A new game**: the first time you play it, it is learned while you play (read-only; a notification says when).
+  Close it and start it again: frame generation comes on from then on.
+- **A learned game**: hooked at launch, frame generation about 25 s after the game sets up its display.
+- **A game known not to work** (Ghost of Yōtei): a notification says why, the game runs as normal.
+- **Crash recovery**: a start that never got frame generation running counts as failed. The next start is a *safe*
+  one (anti-lag and sharpening off, frame generation loaded later). After 3 failed starts in a row the game is skipped
+  until you delete `/data/ps5-fg/games/<title ID>.state`.
+- **Game profiles**: known games get their best Mode the first time (Hogwarts Legacy: 30 → 60). Your menu choice wins
+  from then on. Other games start in **AUTO** mode (below).
+
+Its log is `/data/ps5-fg/logs/ps5-fg-anyauto.txt`. Sending it again replaces the running one.
+
+Steps 1 and 2 do the same by hand.
 
 ## 1. Learn the game (once per game, and after a game update)
 
@@ -56,14 +80,16 @@ On macOS use `/usr/bin/nc` (a Homebrew `nc` can fail with "No route to host").
 
 ## 3. The menu
 
-**L1 + R1 + click the touchpad.** In other games these rows matter:
+**L1 + R1 + click the touchpad.** In other games the menu is one page, every row but Overlay per game:
 
 | Row | Values | Notes |
 |---|---|---|
-| Mode | 40-120, 60-120, 30-60, off | Per game. 40-120 needs the game at 40 or above, 60-120 at 60 or above; 30-60 holds the game at 30 for a steady 60 (the TV goes to 60 Hz from the next launch of that game) |
-| Anti-lag | off, on | Per game, off by default. Hogwarts Legacy closes with it on |
-| Sharpening | off ... high | Shared with GTA VI. Costs GPU time: off for a heavy game |
-| Stats overlay | on / off | Real / total fps, temperatures, clock, fan, power |
+| Mode | AUTO, 40→120, 60→120, 30→60, OFF | AUTO measures the game's own frame rate a few seconds in and picks: 55+ fps 60→120, 36+ 40→120, below 30→60 (it only steps down after that; the row's help says what it picked). 30→60 holds the game at 30 for a steady 60 (the TV goes to 60 Hz from the next launch of that game) |
+| Ghost fix | OFF, ON, DEBUG | Puts the real frame back where LSFG smears a subject the camera keeps still (a third-person character's head). DEBUG tints what it replaces in magenta. Experimental |
+| Sharpness | OFF ... HIGH | Costs GPU time: off for a heavy game |
+| Color & contrast | OFF ... CINEMA | |
+| Anti-Lag | OFF, ON | Off by default. Hogwarts Legacy closes with it on |
+| Overlay | OFF, STATS | Real / total fps, temperatures, clock, fan, power (shared with GTA VI) |
 
 ## 4. Switches (no menu needed)
 
@@ -80,7 +106,8 @@ python3 fg_switch.py $ps5ip show <name>
 | `ghostfix-<title ID>` | The ghost fix (live): where the two real frames agree and LSFG's frame does not - a third-person character the camera keeps in place - the real pixel is put back |
 | `ghostfix-debug-<title ID>` | Tints in magenta what the ghost fix replaces (live) |
 | `antilag-<title ID>` | Anti-lag for that game (the menu's row) |
-| `any-off-<title ID>`, `any-gens1-<title ID>`, `any-60hz-<title ID>` | The Mode row: off, 60-120, 30-60 |
+| `any-off-<title ID>`, `any-40-<title ID>`, `any-gens1-<title ID>`, `any-60hz-<title ID>` | The Mode row: off, 40-120, 60-120, 30-60; none of them: AUTO |
+| `rcas-low/-med/-high-<title ID>`, `color-subtle/-vivid/-cinema-<title ID>` | Sharpness and Color & contrast for that game |
 | `flow75`, `flow100` | LSFG's motion detection at 75 % / full resolution (read at start, shared). Needs more memory: Hogwarts Legacy closes with `flow100` |
 
 The Web File Manager deletes in the background: give it a second before checking.
@@ -99,7 +126,8 @@ python3 fg_logs5.py $ps5ip
 | `seen_calls 0` | The display registration was never seen (learn the game again after an update) |
 | `120 Hz: ... ConfigureOutput 0x80290016` | The game does not declare 120 Hz; the loader declares it for the run (it should not show any more) |
 | `module_start returned 10` and `OUT_OF_DEVICE_MEMORY` | Not enough memory for LSFG |
-| `game gone`, `last step marker: '7'` | The game closed while frame generation started: try again; if it repeats, turn its anti-lag off |
+| `game gone`, `last step marker: '7'` | The game closed while frame generation started: try again (the next start is a safe one); if it repeats, turn its anti-lag off |
+| `skipped. It did not start 3 times in a row` | Crash recovery gave up on the game: delete `/data/ps5-fg/games/<title ID>.state` to try again |
 | `compressed display buffers (DCC)` | Handled: our buffers mirror the game's metadata, the copy-in decompresses |
 
 ## How it works
@@ -123,15 +151,22 @@ python3 fg_logs5.py $ps5ip
 Diagnostics in `native/any`: `anymem.c` (the game's direct-memory calls), `anyattr.c` (its app-info attributes),
 `anyscan.c` (memory block sizes in its code), `anygot.c` (where its display registration goes).
 
+## Adding what you learn about a game
+
+Known games are the `PROFILES` table in `native/any/anyfg.c`: a name, a reason to refuse it, a default Mode switch, a
+longer wait before loading. Add a line for a game you have tested and send a pull request.
+
 ## Building
 
-As the module (`toolchain/b_any.sh`), then the loader:
+The module (`toolchain/b_any.sh`), the registration hook, then the loaders and the auto-launcher:
 
 ```
 PS5SX2=<PS5SX2 checkout> bash toolchain/b_any.sh
 cd native/any
 LLVM_BIN=<llvm bin> bash build_reghook_any.sh
-<payload sdk>/bin/prospero-clang -Wall -Wextra -Werror -O2 -DM3B3C_EMBED_DLL=0 -I. -I../m2r -I../m3b3 -I../m3b2 \
-  -o ps5-fg-any.elf anyfg.c part_m2inj.c part_m3b3c.c ../m3b3/vk_blob.o
+PS5_PAYLOAD_SDK=<payload sdk> bash build_anyauto.sh
 <payload sdk>/bin/prospero-clang -Wall -Wextra -Werror -O2 -o ps5-fg-anylearn.elf anyprobe.c
 ```
+
+`build_anyauto.sh` makes `anyfg.elf` (the loader, = `ps5-fg-any.elf`), `anyfg-auto.elf` (the same with `ANY_AUTO`:
+it learns new games itself) and `anyauto.elf` (= `ps5-fg-anyauto.elf`, with `anyfg-auto.elf` embedded).
