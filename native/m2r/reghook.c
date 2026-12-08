@@ -114,6 +114,10 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
             s->raw_rec[i] = rb[i];
     }
 
+#ifdef REG_ANY
+    if (s->any_noreg == 2) /* diagnostic: nothing of ours at all */
+        s->want_expand = 0;
+#endif
     if (s->want_expand && !s->alloc_done && s->fn_alloc && s->fn_map) {
         typedef int32_t (*alloc_t)(int64_t, int64_t, uint64_t, uint64_t, int32_t, int64_t *);
         typedef int32_t (*map_t)(void **, uint64_t, int32_t, int32_t, int64_t, uint64_t);
