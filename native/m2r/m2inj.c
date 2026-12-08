@@ -387,6 +387,9 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
 
     s.fn_mprotect = fmp;
 #ifdef ANY_GAME
+    s.resv_at = g_any.resv_at; /* the reservation the any loader's allocator hook took: given back at registration */
+    s.fn_release = lib_sym(pid, kl, 3, "sceKernelReleaseDirectMemory");
+    s.resv_release_rc = -111;
     s.got2 = 0; /* no hook2: the module region and pool are taken late by the flip hook (the 11.40 path) */
     s.hook2_addr = 0;
 #else
@@ -577,6 +580,11 @@ int main(void) {
     out("device-memory pool (early, type %d): base %#lx bytes %#lx alloc_rc %#lx map_rc %#lx\n", MOD_POOL_TYPE,
         (unsigned long)s.pool_base, (unsigned long)s.pool_bytes, (unsigned long)(uint64_t)s.pool_alloc_rc,
         (unsigned long)(uint64_t)s.pool_map_rc);
+#ifdef ANY_GAME
+    if (s.resv_at)
+        out("reservation given back at registration: release rc %#lx (%ld)\n", (unsigned long)(uint64_t)s.resv_release_rc,
+            (long)s.resv_release_rc);
+#endif
     out("combined registration: count %lu, rc %#lx (%ld)%s%s\n", (unsigned long)s.final_count,
         (unsigned long)(uint64_t)s.expand_rc, (long)s.expand_rc, s.fallback ? "  [fell back to the game's own call]" : "",
         s.mirror_rec ? "  [mirror_rec: our record copies the game's]" : "");

@@ -147,6 +147,12 @@ struct reg_shared {
     uint64_t attr0[8];
     uint64_t attr1[8];
     uint64_t first_attr_seen;
+    /* any game (native/any, 2026-12-07): a reservation the launch-time allocator hook (any/resvhook.c) took for us
+     * before the game took all its memory; released here at registration, before our buffers are allocated, so
+     * they, the module and LSFG find it free. resv_at = 0 (GTA VI): nothing. */
+    uint64_t resv_at;        /* struct any_resv in the game (0 = none) */
+    uint64_t fn_release;     /* sceKernelReleaseDirectMemory */
+    int64_t resv_release_rc; /* its rc (-111 = not done) */
     struct h2_ent {
         uint64_t size, start, end, phys;
         int32_t type;

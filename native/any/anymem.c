@@ -120,7 +120,7 @@ static int set_ptr(pid_t pid, uintptr_t at, uint64_t v) {
 /* the learned games and their places */
 static char g_titles[32][10];
 static int g_ng;
-static unsigned long g_text_end, g_cave_zeros, g_data_end, g_data_zeros, g_reg2_got, g_image_end;
+static unsigned long g_text_end, g_cave_zeros, g_data_end, g_data_zeros, g_reg2_got, g_image_end, g_allocmain_got, g_alloc_got;
 static void list_games(void) {
     DIR *d = opendir("/data/ps5-fg/games");
     struct dirent *e;
@@ -147,6 +147,8 @@ static int load(const char *t) {
             if (!strcmp(k, "data_zeros")) g_data_zeros = v;
             if (!strcmp(k, "reg2_got")) g_reg2_got = v;
             if (!strcmp(k, "image_end")) g_image_end = v;
+            if (!strcmp(k, "allocmain_got")) g_allocmain_got = v;
+            if (!strcmp(k, "alloc_got")) g_alloc_got = v;
         }
     fclose(f);
     return 0;
@@ -236,13 +238,19 @@ int main(void) {
     g_log = fopen(lp, "w");
     out("%s launched (pid %d): waiting for it to be linked\n", title, (int)pid);
     uintptr_t base = 0;
-    for (int i = 0; i < 1500; i++) {
-        base = (uintptr_t)kernel_dynlib_mapbase_addr(pid, 0);
+    /* the learned slot of the main allocator (else the registration's) as the sign the game is linked: polled
+     * without a pause, so the hook is in before the game's first allocations */
+    const unsigned long watch = g_allocmain_got ? g_allocmain_got : g_alloc_got ? g_alloc_got : g_reg2_got;
+    for (long i = 0; i < 3000000; i++) {
+        if (!base)
+            base = (uintptr_t)kernel_dynlib_mapbase_addr(pid, 0);
         uint64_t v = 0;
-        if (base && rd(pid, base + g_reg2_got, &v, 8) == 0 && v && !(v >= base && v < base + g_image_end))
+        if (base && rd(pid, base + watch, &v, 8) == 0 && v && !(v >= base && v < base + g_image_end))
             break;
-        base = 0;
-        sleep_ms(2);
+        if (i > 2000000) {
+            base = 0;
+            break;
+        }
     }
     if (!base) {
         out("the game was not linked in time\n");
@@ -280,10 +288,17 @@ int main(void) {
     uintptr_t slot_at[12];
     uint64_t slot_orig[12];
     int nslots = 0;
-    for (int k = 0; k < 3; k++) {
+    for (int kk = 0; kk < 3; kk++) {
+        const int k = kk == 0 ? 1 : kk == 1 ? 0 : 2; /* the learned main allocator first: no scan before it */
         const uintptr_t a = sym(pid, names[k]);
         uintptr_t s[4];
-        const int n = a ? find_slots(pid, base, base + g_image_end, a, s, 4) : 0;
+        const unsigned long learned = k == 0 ? g_alloc_got : k == 1 ? g_allocmain_got : 0;
+        uint64_t lv = 0;
+        int n = 0;
+        if (a && learned && rd(pid, base + learned, &lv, 8) == 0 && lv == a)
+            s[n++] = base + learned;
+        else if (a)
+            n = find_slots(pid, base, base + g_image_end, a, s, 4);
         out("%s at %#lx: %d slot(s) in the game\n", names[k], (unsigned long)a, n);
         for (int j = 0; j < n && nslots < 12; j++) {
             uint8_t blob[512];

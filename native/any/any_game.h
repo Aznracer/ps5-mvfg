@@ -9,6 +9,8 @@ struct any_game {
     uintptr_t dcbflip_plt, dcbflip_got;   /* sceAgcDcbSetFlip */
     uintptr_t submitdcb_got;              /* sceAgcDriverSubmitDcb */
     uintptr_t pad_got;                    /* scePadReadState (or scePadRead) */
+    uintptr_t allocmain_got;              /* sceKernelAllocateMainDirectMemory (the reservation's hook) */
+    uintptr_t resv_at;                    /* absolute: struct any_resv in the game, 0 = no reservation */
     uintptr_t cave_zeros, data_end, data_zeros;
     /* chosen by the loader */
     uintptr_t cave_reg, cave_thread;      /* the reghook blob, the module loader's thread blob (0x1000 each) */

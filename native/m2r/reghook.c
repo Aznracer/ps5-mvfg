@@ -23,6 +23,15 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
           uint64_t a7, uint64_t a8) {
     struct reg_shared *s = sp();
     s->seen_calls++;
+    /* any game: give back the memory reserved for us at the game's start, right before our buffers are allocated */
+    if (s->resv_at && s->fn_release) {
+        volatile uint64_t *r = (volatile uint64_t *)(uintptr_t)s->resv_at; /* any_resv: [1] len [2] phys [3] rc [5] released */
+        if (r[1] && r[3] == 0 && r[2] && !r[5]) {
+            typedef int32_t (*rel_t)(int64_t, uint64_t);
+            s->resv_release_rc = ((rel_t)s->fn_release)((int64_t)r[2], r[1]);
+            r[5] = 1;
+        }
+    }
     /* install the second-allocator hook (13.00): the 6.2 GiB call goes through a different import
      * (0x800299610) than libkernel's AllocateDirectMemory. Patch its GOT slot here, at registration,
      * on the game's main thread - where direct-memory queries/allocations actually work. */

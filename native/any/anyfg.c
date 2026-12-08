@@ -31,6 +31,9 @@
 
 #include "any_game.h"
 #include "reg_shared.h"
+#include "any_resv.h"
+#include "resvhook_blob.h"
+#include <signal.h>
 
 struct any_game g_any;
 int m2inj_main(void);
@@ -102,6 +105,100 @@ typedef struct app_info {
 } app_info_t;
 int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
 
+static int rdp(pid_t pid, uintptr_t a, void *d, size_t n) { return mdbg_copyout(pid, (intptr_t)a, d, n); }
+static int wrp(pid_t pid, uintptr_t addr, const void *src, size_t n) {
+    uint8_t back[512];
+    if (n > sizeof(back))
+        return -1;
+    for (int k = 0; k < 2; k++) {
+        const uint8_t *s = src;
+        uintptr_t a = addr;
+        size_t left = n;
+        int bad = 0;
+        while (left && !bad) {
+            size_t c = 0x1000u - (a & 0xfffu);
+            if (c > left)
+                c = left;
+            bad = (k == 0 ? kernel_proc_copyin(pid, s, (intptr_t)a, c) : mdbg_copyin(pid, s, (intptr_t)a, c)) != 0;
+            s += c, a += c, left -= c;
+        }
+        if (!bad && rdp(pid, addr, back, n) == 0 && memcmp(back, src, n) == 0)
+            return 0;
+    }
+    return -1;
+}
+static int stopped_state(pid_t pid) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid};
+    static unsigned char buf[8192];
+    size_t len = sizeof(buf);
+    if (sysctl(mib, 4, buf, &len, NULL, 0) != 0 || len == 0 || ((struct kinfo_proc *)buf)->ki_pid != pid)
+        return -1;
+    return ((struct kinfo_proc *)buf)->ki_stat == 4;
+}
+static int set_ptr(pid_t pid, uintptr_t at, uint64_t v) {
+    const int stopped = kill(pid, SIGSTOP) == 0;
+    if (stopped)
+        for (int i = 0; i < 50 && stopped_state(pid) != 1; i++)
+            sleep_ms(2);
+    const int r = wrp(pid, at, &v, 8);
+    if (stopped)
+        for (int i = 0; i < 10; i++) {
+            kill(pid, SIGCONT);
+            sleep_ms(3);
+            if (stopped_state(pid) == 0)
+                break;
+        }
+    return r;
+}
+#ifndef ANY_RESV_BYTES
+#define ANY_RESV_BYTES UINT64_C(0x50000000) /* 1.25 GiB: our 4 buffers, the module and LSFG */
+#endif
+/* the reservation: hook the game's AllocateMainDirectMemory the moment the game is linked, before its first big
+ * request. 0 = in (or nothing to do), -1 = could not. */
+static int install_resv(pid_t pid) {
+    if (!g_any.allocmain_got) {
+        out("no reservation: this game's AllocateMainDirectMemory was not learned (LSFG may lack memory)\n");
+        return 0;
+    }
+    uintptr_t base = 0;
+    uint64_t cur = 0;
+    for (long i = 0; i < 3000000; i++) {
+        if (!base)
+            base = (uintptr_t)kernel_dynlib_mapbase_addr(pid, 0);
+        if (base && rdp(pid, base + g_any.allocmain_got, &cur, 8) == 0 && cur &&
+            !(cur >= base && cur < base + g_any.image_end))
+            break;
+        cur = 0;
+    }
+    if (!cur) {
+        out("no reservation: the game was not linked in time\n");
+        return -1;
+    }
+    struct any_resv r;
+    memset(&r, 0, sizeof(r));
+    r.magic = ANY_RESV_MAGIC;
+    r.len = ANY_RESV_BYTES;
+    r.rc = -111;
+    r.trigger = UINT64_C(0x100000000); /* the game's first request of 4 GiB or more: its "take everything" */
+    const uintptr_t at = base + g_any.data_reg + 0x1800, code = base + g_any.cave_thread + 0xc00;
+    uint8_t blob[512];
+    memcpy(blob, resvhook_blob, resvhook_blob_len);
+    const uint64_t pv[2] = {at, cur}, ph[2] = {ANY_RESV_DATA_PH, ANY_RESV_ORIG_PH};
+    for (unsigned i = 0; i + 8 <= resvhook_blob_len; i++)
+        for (int q = 0; q < 2; q++)
+            if (!memcmp(blob + i, &ph[q], 8))
+                memcpy(blob + i, &pv[q], 8);
+    if (wrp(pid, at, &r, sizeof(r)) != 0 || wrp(pid, code, blob, resvhook_blob_len) != 0 ||
+        set_ptr(pid, base + g_any.allocmain_got, code) != 0) {
+        out("no reservation: writing its hook failed\n");
+        return -1;
+    }
+    g_any.resv_at = at;
+    out("reservation hook in (%lu MiB, at the game's first request of 4 GiB or more)\n",
+        (unsigned long)(ANY_RESV_BYTES >> 20));
+    return 0;
+}
+
 /* ---- the learned games ---- */
 #define MAX_GAMES 32
 static char g_titles[MAX_GAMES][10];
@@ -130,6 +227,7 @@ static int load_game(const char *title, struct any_game *g) {
             {"dcbflip_got", offsetof(struct any_game, dcbflip_got)},
             {"submitdcb_got", offsetof(struct any_game, submitdcb_got)},
             {"padstate_got", offsetof(struct any_game, pad_got)},
+            {"allocmain_got", offsetof(struct any_game, allocmain_got)},
             {"cave_zeros", offsetof(struct any_game, cave_zeros)},
             {"data_end", offsetof(struct any_game, data_end)},
             {"data_zeros", offsetof(struct any_game, data_zeros)}};
@@ -255,15 +353,16 @@ int main(void) {
         (unsigned long)g_any.data_reg);
     /* the code and data space must still be zero (nothing else of anyone's there) */
     {
-        const uintptr_t base = (uintptr_t)kernel_dynlib_mapbase_addr(pid, 0);
+        uintptr_t base = 0;
         static uint8_t b[0x1000];
         int busy = 0;
-        for (int tries = 0; tries < 200 && !base; tries++)
-            sleep_ms(5);
+        for (int tries = 0; tries < 2000 && !(base = (uintptr_t)kernel_dynlib_mapbase_addr(pid, 0)); tries++)
+            sleep_ms(1);
         if (base) {
-            if (mdbg_copyout(pid, (intptr_t)(base + g_any.cave_reg), b, 0x1000) == 0)
-                for (int k = 0; k < 0x1000; k++)
-                    busy |= b[k];
+            for (int pg = 0; pg < 2; pg++)
+                if (mdbg_copyout(pid, (intptr_t)(base + g_any.cave_reg + pg * 0x1000), b, 0x1000) == 0)
+                    for (int k = 0; k < 0x1000; k++)
+                        busy |= b[k];
             for (int pg = 0; pg < 3; pg++)
                 if (mdbg_copyout(pid, (intptr_t)(base + g_any.data_reg + pg * 0x1000), b, 0x1000) == 0)
                     for (int k = 0; k < 0x1000; k++)
@@ -274,6 +373,7 @@ int main(void) {
             return 1;
         }
     }
+    (void)install_resv(pid);
     m2inj_wait_launch_s = 30;
     const int r = m2inj_main();
     if (r != 0) {
@@ -288,6 +388,15 @@ int main(void) {
             out("anyfg: the game did not take our display buffers: no frame generation. Report: %s\n", LOG_PATH);
             return 1;
         }
+    }
+    if (g_any.resv_at) {
+        struct any_resv rv;
+        memset(&rv, 0, sizeof(rv));
+        (void)rdp(pid, g_any.resv_at, &rv, sizeof(rv));
+        out("reservation: %s (rc %#lx, %lu MiB at phys %#lx, type %lu; the game's allocator calls seen %lu), %s\n",
+            rv.done ? "taken" : "NOT taken (no request of 4 GiB or more came)", (unsigned long)(uint64_t)rv.rc,
+            (unsigned long)(rv.len >> 20), (unsigned long)rv.phys, (unsigned long)rv.type, (unsigned long)rv.calls,
+            rv.released ? "given back at registration" : "not given back");
     }
     out("waiting %d s, then loading frame generation into %s\n", ANY_WAIT_S, title);
     sleep_ms(ANY_WAIT_S * 1000L);
