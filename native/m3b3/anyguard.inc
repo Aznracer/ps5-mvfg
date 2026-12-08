@@ -1,8 +1,9 @@
 /* anyguard.inc - the ghost fix for games other than GTA VI (2026-12-08, AI-assisted). Included by loop_label_inline.inc
  * after lsfg_hdr.inc. GTA VI's Guard takes the player from the real frame inside her outline, which the game's own
- * data gives; another game gives no outline, so this pass works from the pictures alone (anyguard.comp): a generated
- * pixel that is a blend of the two real frames where they differ - LSFG's double image around a moving head - becomes
- * the nearer real frame's pixel. Recorded right after LSFG's passes, on each generated frame of the block.
+ * data gives; another game gives no outline, so this pass works from the pictures alone (anyguard.comp): where the two
+ * real frames agree (a third-person character the camera keeps in place) and the generated pixel does not, LSFG
+ * invented it - the real frames' pixel is put back. 2026-12-08 first try (a blend test where the frames differ) hit
+ * the whole background in a camera turn and missed the head: replaced. Recorded right after LSFG's passes, on each generated frame of the block.
  *
  * Per game, live: /data/ps5-fg/switches/ghostfix-<title ID> turns it on, ghostfix-debug-<title ID> tints what it
  * replaces (magenta), to judge it. The views are LSFG's own (frames and outputs): with 10-bit buffers lsfg_hdr.inc has
@@ -24,7 +25,7 @@ static bool g_ag_on_logged = false, g_ag_was_on = false, g_ag_was_dbg = false;
 struct ag_push
 {
     uint32_t w, h;
-    float t, thr, k;
+    float t, still, bad;
     uint32_t debug;
 };
 
@@ -136,7 +137,8 @@ static void anyguard_record(VkCommandBuffer cmd, uint32_t gens, uint32_t target,
             w[i].pImageInfo = &ii[i];
         }
         vkUpdateDescriptorSets(g_ag_device, 4, w, 0, nullptr);
-        const ag_push pc = {LSFG_W, LSFG_H, gens == 2 ? (g ? 2.0f / 3.0f : 1.0f / 3.0f) : 0.5f, 0.06f, 0.35f,
+        /* still: the real frames within ~3 % of each other; bad: the generated pixel ~10 % off them (PQ / sRGB values) */
+        const ag_push pc = {LSFG_W, LSFG_H, gens == 2 ? (g ? 2.0f / 3.0f : 1.0f / 3.0f) : 0.5f, 0.03f, 0.10f,
                             dbg ? 1u : 0u};
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_ag_playout, 0, 1, &g_ag_set[g], 0, nullptr);
         vkCmdPushConstants(cmd, g_ag_playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);

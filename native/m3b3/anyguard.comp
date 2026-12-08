@@ -1,9 +1,10 @@
 #version 450
 // anyguard.comp - the ghost fix for games other than GTA VI (anyguard.inc). LSFG builds a generated frame from the image
-// alone; where it cannot follow something (a head turning, hair) it blends the two real frames on the spot - the
-// double image. Such a pixel sits close to the mix of the previous and the next real frame there while those two
-// differ: it is replaced by the nearer real frame's pixel (a little judder there instead of a ghost). Pixels LSFG
-// moved (they match neither and not their mix) and still areas are left alone. Debug: the replaced pixels tinted.
+// alone. Around a third-person character the camera keeps on screen (she stays put while the world turns behind her),
+// LSFG drags the world's motion into her: a smeared, doubled head. The two real frames agree there (same pixel before
+// and after, the area around it too) while the generated pixel is far from both: LSFG invented it - it gets the real
+// frames' pixel (their mix at the frame's moment). Wherever the real frames differ (anything moving on screen, a camera
+// pan) nothing is touched, so turning the camera keeps LSFG's smooth motion. Debug: the replaced pixels tinted.
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform texture2D prevf;
@@ -14,24 +15,31 @@ layout(push_constant) uniform PC
 {
     uint w, h;
     float t;     // the generated frame's place between the two real frames (1/2, or 1/3 and 2/3)
-    float thr;   // how different the two real frames must be (0..1 per channel)
-    float k;     // how close to their mix counts as a blend (a share of that difference)
+    float still; // the real frames count as the same below this difference (0..1 per channel), the area around too
+    float bad;   // and the generated pixel as invented when this far from them
     uint debug;  // 1: tint what is replaced
 } pc;
 float d3(vec3 a) { return max(max(abs(a.r), abs(a.g)), abs(a.b)); }
+float dpn(ivec2 q)
+{
+    const ivec2 c = clamp(q, ivec2(0), ivec2(int(pc.w) - 1, int(pc.h) - 1));
+    return d3(texelFetch(prevf, c, 0).rgb - texelFetch(nextf, c, 0).rgb);
+}
 void main()
 {
     const ivec2 q = ivec2(gl_GlobalInvocationID.xy);
     if (q.x >= int(pc.w) || q.y >= int(pc.h))
         return;
     const vec4 p = texelFetch(prevf, q, 0), n = texelFetch(nextf, q, 0), g = texelFetch(genr, q, 0);
-    const float dp = d3(p.rgb - n.rgb);
-    if (dp < pc.thr)
-        return;
+    if (d3(p.rgb - n.rgb) > pc.still)
+        return; /* moving here: LSFG's */
     const vec4 m = mix(p, n, pc.t);
-    if (d3(g.rgb - m.rgb) > pc.k * dp)
+    if (d3(g.rgb - m.rgb) < pc.bad)
+        return; /* LSFG agrees with the real frames */
+    /* still around it too (4 px each way): a moving edge that happens to land on the same value is left alone */
+    if (max(max(dpn(q + ivec2(4, 0)), dpn(q - ivec2(4, 0))), max(dpn(q + ivec2(0, 4)), dpn(q - ivec2(0, 4)))) > pc.still)
         return;
-    vec4 v = pc.t < 0.5 ? p : n;
+    vec4 v = m;
     if (pc.debug != 0u)
         v.rgb = mix(v.rgb, vec3(1.0, 0.0, 1.0), 0.6);
     imageStore(genw, q, v);
