@@ -393,6 +393,9 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
     s.fn_mprotect = fmp;
 #ifdef ANY_GAME
     s.any_mode = 1;
+#ifdef ANY_NOREG
+    s.any_noreg = 1;
+#endif
     s.resv_at = g_any.resv_at; /* the reservation the any loader's allocator hook took: given back at registration */
     s.fn_release = lib_sym(pid, kl, 3, "sceKernelReleaseDirectMemory");
     s.resv_release_rc = -111;

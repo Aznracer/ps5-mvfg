@@ -157,6 +157,10 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
             }
             /* a buffer we could not get (too little free memory on this console / firmware): stop taking memory and
              * append none, so the game's own registration goes through unchanged and frame generation stays off */
+#ifdef REG_ANY
+            if (s->any_noreg)
+                s->want_expand = 0;
+#endif
             if (s->alloc_rc[i] != 0 || s->map_rc[i] != 0 || !s->buf_virt[i]) {
                 s->want_expand = 0;
                 break;

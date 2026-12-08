@@ -170,6 +170,7 @@ struct reg_shared {
     uint64_t dcc_meta_off, dcc_meta_len, dcc_alloc;
     uint64_t fn_vo_unreg; /* sceVideoOutUnregisterBuffers: our own set registered again with the game's latest format */
     int64_t vo_unreg_rc;
+    uint64_t any_noreg; /* diagnostic: our buffers allocated, not registered */
 #define REG_ANY_OWN_SET 3 /* the metadata's offset in a buffer, its length, our allocation */
     struct h2_ent {
         uint64_t size, start, end, phys;
