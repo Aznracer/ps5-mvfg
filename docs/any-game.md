@@ -43,7 +43,7 @@ It stays running and arms every game launch (GTA VI has its own auto-launcher an
 - **A learned game**: hooked at launch, frame generation about 25 s after the game sets up its display.
 - **A game known not to work** (Ghost of Yōtei): a notification says why, the game runs as normal.
 - **Crash recovery**: a start that never got frame generation running counts as failed. The next start is a *safe*
-  one (anti-lag and sharpening off, frame generation loaded later). After 3 failed starts in a row the game is skipped
+  one (anti-lag, sharpening and the ghost fix off, frame generation loaded later). After 3 failed starts in a row the game is skipped
   until you delete `/data/ps5-fg/games/<title ID>.state`.
 - **Game profiles**: known games get their best Mode the first time (Hogwarts Legacy: 30 → 60). Your menu choice wins
   from then on. Other games start in **AUTO** mode (below).

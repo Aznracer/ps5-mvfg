@@ -266,7 +266,7 @@ static const char *antilag_flag(void)
     return name;
 }
 static bool g_any_no120 = false; /* the loader asked for no 120 Hz output this run */
-static bool g_any_safe = false;  /* any game: a safe start (crash recovery) - no anti-lag, no sharpening */
+static bool g_any_safe = false;  /* any game: a safe start (crash recovery) - no anti-lag, no sharpening, no ghost fix */
 #define GAME_IMAGE_END     (g_any_mode ? g_any_image_end : GAME_BASE + 0xe7c8000ull)
 #define BUF_BYTES_EXPECTED 33423360ull          /* 3840 * 2176 * 4 (M2a pitch/aligned height) */
 

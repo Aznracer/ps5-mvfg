@@ -94,7 +94,7 @@ static void anyguard_record(VkCommandBuffer cmd, uint32_t gens, uint32_t target,
 {
     if (!any_game() || !g_backend)
         return;
-    const bool on = sw_on(any_sw("ghostfix")), dbg = sw_on(any_sw("ghostfix-debug"));
+    const bool on = sw_on(any_sw("ghostfix")) && !g_any_safe, dbg = sw_on(any_sw("ghostfix-debug")); /* not in a safe start */
     if (on != g_ag_was_on || dbg != g_ag_was_dbg || !g_ag_on_logged)
     {
         g_ag_was_on = on, g_ag_was_dbg = dbg, g_ag_on_logged = true;

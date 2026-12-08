@@ -520,7 +520,7 @@ static void profile_apply(const char *title) {
 }
 
 /* ---- crash recovery: /data/ps5-fg/games/<title>.state "fails=N" - starts in a row that never got frame generation
- * running (HEALTHY_GEN generated frames). 1-2: the next start is a safe one (anti-lag and sharpening off for it, frame
+ * running (HEALTHY_GEN generated frames). 1-2: the next start is a safe one (anti-lag, sharpening and the ghost fix off for it, frame
  * generation loaded later); 3: the game is left alone until the file is deleted (or the game learned again). ---- */
 #define ANY_MAX_FAILS 3
 static int fails_read(const char *title) {
@@ -744,9 +744,9 @@ static int run_game(pid_t pid, const char *title) {
     }
     g_any.safe = fails > 0;
     if (g_any.safe) {
-        out("%s: the last start failed (%d in a row) - a safe start: anti-lag and sharpening off, loaded later\n", title,
+        out("%s: the last start failed (%d in a row) - a safe start: anti-lag, sharpening, ghost fix off, loaded later\n", title,
             fails);
-        notify("Frame generation: a safe start for %s.\nThe last one failed: anti-lag and sharpening off, loaded later.",
+        notify("Frame generation: a safe start for %s.\nThe last one failed: anti-lag, sharpening, ghost fix off, loaded later.",
                name);
     }
     profile_apply(title);
