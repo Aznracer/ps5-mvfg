@@ -909,11 +909,39 @@ static bool show_filled(int32_t handle, uint32_t b, int32_t mode, int64_t arg, i
     hitch_flip(handle, filled);
     return true;
 }
+/* DCC compressed display buffers (g_dcc): our buffer b's metadata for what was just copied into it - the game's own
+ * when the picture is the game's buffer as it is (compressed: the first frame, frame generation off), else all 0xff
+ * (uncompressed: the ring image, LSFG's output). Streaming stores, so the display sees them. */
+__attribute__((target("avx2"))) static void dcc_meta_fill(uint8_t *m, size_t n)
+{
+    const __m256i ones = _mm256_set1_epi32(-1);
+    for (size_t i = 0; i + 32 <= n; i += 32)
+        _mm256_stream_si256((__m256i *)(m + i), ones);
+    _mm_sfence();
+}
+static void dcc_meta_for(uint32_t b, const void *src)
+{
+    if (!g_dcc || b >= 4 || !g_our_bufs[b])
+        return;
+    uint8_t *const m = (uint8_t *)(uintptr_t)(g_our_bufs[b] + g_dcc_meta_off);
+    const bool game = src && ((uintptr_t)src == game_buf(0) || (uintptr_t)src == game_buf(1));
+    if (game)
+    {
+        frame_copy(m, (const uint8_t *)src + g_dcc_meta_off, (size_t)g_dcc_meta_len, true);
+        g_dcc_meta_game[b] = true;
+    }
+    else if (g_dcc_meta_game[b])
+    {
+        dcc_meta_fill(m, (size_t)g_dcc_meta_len);
+        g_dcc_meta_game[b] = false;
+    }
+}
 /* our buffer b, filled from src, flipped; true when VideoOut took it */
 static bool show(int32_t handle, uint32_t b, const void *src, bool gpu_src, int32_t mode, int64_t arg, int tries,
                  int32_t *rc_out)
 {
     menu_frame_copy((void *)(uintptr_t)g_our_bufs[b], src, (size_t)g_buf_bytes, gpu_src); /* frame_copy (+ the menu) */
+    dcc_meta_for(b, src);
     return show_filled(handle, b, mode, arg, tries, rc_out);
 }
 
@@ -2225,7 +2253,7 @@ static void present_frame_job(const frame_job &j)
             const void *const game_src = (const void *)(uintptr_t)game_buf(j.f.buf);
             /* with 2 generated frames a job needs 3 of our 4 buffers besides the one on screen: none to claim early */
             const bool one_gen = s.gens <= 1u;
-            if (g_early && one_gen && j.post_slot < 0 && game_src && g_lat_precopy_on)
+            if (g_early && one_gen && j.post_slot < 0 && game_src && g_lat_precopy_on && !g_dcc)
             {
                 pre_buf = take_buffer_now((int32_t)j.f.handle);
                 if (pre_buf >= 0)
@@ -2261,6 +2289,7 @@ static void present_frame_job(const frame_job &j)
                     {
                         menu_frame_copy((void *)(uintptr_t)g_our_bufs[pre_buf], g_post_mapped[j.post_slot],
                                         (size_t)g_buf_bytes, true);
+                        dcc_meta_for((uint32_t)pre_buf, g_post_mapped[j.post_slot]);
                         pre_post = true;
                         g_lat_precopied_post++;
                     }
@@ -2291,6 +2320,7 @@ static void present_frame_job(const frame_job &j)
                 g_marker_timeouts++;
         }
     }
+    const void *dcc_missed_src = nullptr; /* DCC: a missed block's frame, shown from the game's buffer */
     /* a GPU copy-in whose block never ran: the ring image still holds an old frame, and the next block reads this one
      * as its previous frame. Copy it in on the CPU before that block may run. */
     if (j.gpu_copy && !chain_ran)
@@ -2298,7 +2328,15 @@ static void present_frame_job(const frame_job &j)
         if (j.f.label)
             (void)wait_label(j.f.label);
         const void *src = (const void *)(uintptr_t)game_buf(j.f.buf);
-        if (src && j.frame)
+        if (g_dcc)
+        {
+            /* compressed: the CPU cannot fill the ring image. This frame is shown from the game's buffer as it is
+             * (its metadata with it: show), and LSFG starts its history over at the next block */
+            dcc_missed_src = src;
+            if (g_backend)
+                g_backend->Reset();
+        }
+        else if (src && j.frame)
             frame_copy((void *)j.frame, src, (size_t)g_buf_bytes, true);
         g_ci_fallbacks++;
     }
@@ -2336,10 +2374,14 @@ static void present_frame_job(const frame_job &j)
             g_fg_mv_corrupt_blocks++;
     }
     const bool use_post = chain_ran && j.post_slot >= 0 && j.post_slot < 3 && g_post_mapped[j.post_slot] != nullptr;
+    if (dcc_missed_src)
+        present_now(present_job{j.f, j.seq, 0, j.target, dcc_missed_src, true, -1, t_ready});
+    else
     present_now(present_job{j.f, j.seq, gens, j.target, use_post ? g_post_mapped[j.post_slot] : j.frame,
                             use_post || frame_gpu, use_post == pre_post ? pre_buf : -1, t_ready});
 #else
-    present_now(present_job{j.f, j.seq, gens, j.target, j.frame, frame_gpu, pre_buf, t_ready});
+    present_now(present_job{j.f, j.seq, gens, j.target, dcc_missed_src ? dcc_missed_src : j.frame,
+                            frame_gpu || dcc_missed_src, dcc_missed_src ? -1 : pre_buf, t_ready});
 #endif
     for (bool &r : g_buf_res)
         r = false; /* a buffer claimed early and not flipped (the frame shown from elsewhere) is free again */

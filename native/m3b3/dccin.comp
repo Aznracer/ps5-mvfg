@@ -1,0 +1,19 @@
+#version 450
+// dccin.comp - the game's frame into LSFG's ring image when the game's display buffers are DCC compressed (any game:
+// Ghost of Yotei). The source is read through a texture descriptor that carries the buffer's metadata, so the texture
+// unit decompresses it; the destination is the ring image's own layout, uncompressed. Both descriptors are raw words
+// (copyin.inc dcc_words), the same format on both sides, so the pixel words pass unchanged.
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0) uniform texture2D src;
+layout(set = 0, binding = 1) uniform writeonly image2D dst;
+layout(push_constant) uniform PC
+{
+    uint w, h;
+} pc;
+void main()
+{
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x < int(pc.w) && p.y < int(pc.h))
+        imageStore(dst, p, texelFetch(src, p, 0));
+}

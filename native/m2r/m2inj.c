@@ -23,7 +23,11 @@
 #include <ps5/klog.h>
 #include <ps5/mdbg.h>
 
+#ifdef ANY_GAME
+#include "reghook_any_blob.h" /* native/any/build_reghook_any.sh: reghook.c with REG_ANY */
+#else
 #include "reghook_blob.h"
+#endif
 #include "reg_shared.h"
 #include "fw_profiles.h"
 #include "proc_write.h"
@@ -398,6 +402,11 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
         s.fn_vo_sup = lib_sym(pid, vl, 1, "sceVideoOutIsOutputSupported");
         s.fn_vo_cfg = lib_sym(pid, vl, 1, "sceVideoOutConfigureOutput");
     }
+    {
+        const char *const vl[] = {"libSceVideoOut.sprx"};
+        s.fn_vo_unreg = lib_sym(pid, vl, 1, "sceVideoOutUnregisterBuffers");
+    }
+    s.vo_unreg_rc = -111;
     s.got2 = 0; /* no hook2: the module region and pool are taken late by the flip hook (the 11.40 path) */
     s.hook2_addr = 0;
 #else
@@ -539,6 +548,9 @@ int main(void) {
             const char *const vl[] = {"libSceVideoOut.sprx"};
             const uint64_t fv[2] = {lib_sym(hooked, vl, 1, "sceVideoOutIsOutputSupported"),
                                     lib_sym(hooked, vl, 1, "sceVideoOutConfigureOutput")};
+            const uint64_t fu = lib_sym(hooked, vl, 1, "sceVideoOutUnregisterBuffers");
+            if (fu)
+                wr(hooked, data + offsetof(struct reg_shared, fn_vo_unreg), &fu, 8);
             if (fv[0] && fv[1]) {
                 /* the check first, then the call: the hook reads fn_vo_cfg only with fn_vo_sup set */
                 wr(hooked, data + offsetof(struct reg_shared, fn_vo_sup), &fv[0], 8);
@@ -576,23 +588,16 @@ int main(void) {
     }
 #ifdef ANY_GAME
     if (s.dcc) {
-        out("this game shows compressed display buffers (a metadata plane per buffer): frame generation cannot use them\n"
-            "yet - its registrations were left alone, nothing else changed. What it registered:\n");
-        for (uint64_t c = 0; c < s.ncalls && c < 4; c++) {
-            const struct reg_call *k = &s.calls[c];
-            out("  call %lu: set %lu start %lu count %lu\n    attr", (unsigned long)c, (unsigned long)k->set,
-                (unsigned long)k->start, (unsigned long)k->count);
-            for (int i = 0; i < 8; i++)
-                out(" %#lx", (unsigned long)k->attr[i]);
-            out("\n    records");
-            for (int i = 0; i < 8; i++)
-                out(" %#lx", (unsigned long)k->rec[i]);
-            out("\n");
-        }
-        g_any.dcc_data = s.calls[0].rec[0];
-        g_any.dcc_meta = s.calls[0].rec[1];
-        out("m2inj: done\n");
-        return 0;
+        out("compressed display buffers (DCC): metadata at +%#lx (%lu bytes per buffer); ours mirror it, all uncompressed,\n"
+            "in a set of their own (set %d at %lu, re-registered %lu times; unregister rc %ld)\n",
+            (unsigned long)s.dcc_meta_off, (unsigned long)s.dcc_meta_len, REG_ANY_OWN_SET, (unsigned long)s.our_start,
+            (unsigned long)s.expand_count, (long)s.vo_unreg_rc);
+        for (uint64_t c = 0; c < s.ncalls && c < 4; c++)
+            out("  the game's call %lu: set %lu start %lu count %lu, format %#lx\n", (unsigned long)c,
+                (unsigned long)s.calls[c].set, (unsigned long)s.calls[c].start, (unsigned long)s.calls[c].count,
+                (unsigned long)s.calls[c].attr[4]);
+        if (s.dcc == 2)
+            out("  a metadata layout this build does not know: our buffers were not added\n");
     }
     if (s.vo_cfg_rc == -111)
         out("120 Hz: not asked at registration (%s)\n", s.fn_vo_cfg ? "the hook did not get to it" : "the video library was not found, or any-60hz is set");

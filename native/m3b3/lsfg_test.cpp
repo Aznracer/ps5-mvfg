@@ -271,6 +271,11 @@ static inline uint64_t game_buf(uint32_t i)
     return ((volatile struct reg_shared *)REG_STRUCT_ADDR)->game_bufs[i & 1u];
 }
 static uint64_t g_our_bufs[4] = {0, 0, 0, 0};
+/* any game with DCC compressed display buffers (Ghost of Yotei): the metadata's offset and length in a display buffer
+ * (ours mirror the game's layout, their metadata all 0xff = uncompressed; reghook.c) */
+static bool g_dcc = false;
+static uint64_t g_dcc_meta_off = 0, g_dcc_meta_len = 0;
+static bool g_dcc_meta_game[4] = {}; /* our buffer b holds the game's metadata (a compressed frame copied as it is) */
 static uint64_t g_our_start = 2;
 static uint64_t g_buf_bytes = BUF_BYTES_EXPECTED;
 static bool g_loop_ready = false;
@@ -2123,6 +2128,9 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
             g_our_bufs[i] = reg->buf_virt[i];
         g_our_start = reg->our_start;
         g_buf_bytes = reg->buf_bytes;
+        g_dcc = g_any_mode && reg->dcc == 1 && reg->dcc_meta_off >= reg->buf_bytes && reg->dcc_meta_len;
+        g_dcc_meta_off = reg->dcc_meta_off;
+        g_dcc_meta_len = reg->dcc_meta_len;
         g_reg_handle = (int32_t)reg->last[0]; /* handle, set, start, count, attr of the game's call */
     }
     /* (b) the command pool/buffer and the queue */

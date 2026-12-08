@@ -23,6 +23,7 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
           uint64_t a7, uint64_t a8) {
     struct reg_shared *s = sp();
     s->seen_calls++;
+#ifdef REG_ANY
     /* any game: give back the memory reserved for us at the game's start, right before our buffers are allocated */
     if (s->resv_at && s->fn_release) {
         volatile uint64_t *r = (volatile uint64_t *)(uintptr_t)s->resv_at; /* any_resv: [1] len [2] phys [3] rc [5] released */
@@ -32,8 +33,7 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
             r[5] = 1;
         }
     }
-    /* any game: display buffers with a metadata plane (DCC compressed scan-out) - ours have none and frame generation
-     * cannot read compressed frames yet: leave the game's registrations alone */
+#ifdef REG_ANY
     if (s->any_mode && s->ncalls < 4) {
         struct reg_call *c = &s->calls[s->ncalls++];
         c->set = set_index, c->start = start_index, c->count = count;
@@ -42,14 +42,26 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
             c->rec[i] = buffers && (uint64_t)i < count * 4 ? ((const volatile uint64_t *)(uintptr_t)buffers)[i] : 0;
         }
     }
-    if (s->any_mode && buffers && count && ((const volatile uint64_t *)(uintptr_t)buffers)[1]) {
-        s->dcc = 1;
-        s->want_expand = 0;
+    /* any game: display buffers with a metadata plane (DCC compressed scan-out, Ghost of Yotei). Ours get the same
+     * layout (image, then the metadata at the game's offset), the metadata all 0xff = every block uncompressed, so
+     * the display reads our plain pictures. Learned at the first call, before our buffers are allocated. */
+    if (s->any_mode && !s->alloc_done && buffers && count) {
+        const volatile uint64_t *rb = (const volatile uint64_t *)(uintptr_t)buffers;
+        if (rb[1] > rb[0]) {
+            const uint64_t off = rb[1] - rb[0];
+            uint64_t stride = count >= 2 && rb[4] > rb[1] ? rb[4] - rb[0] : off + 0x28000;
+            if (off >= s->buf_bytes && off < 0x4000000 && stride > off && stride - off <= 0x100000) {
+                s->dcc = 1;
+                s->dcc_meta_off = off;
+                s->dcc_meta_len = stride - off;
+                s->dcc_alloc = (stride + 0x1ffff) & ~UINT64_C(0x1ffff);
+            } else {
+                s->dcc = 2; /* a layout we do not know: ours are not added */
+                s->want_expand = 0;
+            }
+        }
     }
-    if (s->dcc)
-        return (uint64_t)(int64_t)((reg_fn)s->orig_register)((int32_t)handle, (int32_t)set_index, (int32_t)start_index,
-                                                             (void *)(uintptr_t)buffers, (int32_t)count,
-                                                             (void *)(uintptr_t)attr, (int32_t)a7, (void *)(uintptr_t)a8);
+#endif
     /* any game: 120 Hz output, asked for before the registration (the game's output is open by now) */
     if (s->fn_vo_cfg && s->fn_vo_sup && s->vo_cfg_rc == -111) {
         typedef int32_t (*vo_t)(int32_t, uint32_t, const void *, const void *, const void *);
@@ -57,6 +69,7 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
         s->vo_sup_rc = sup;
         s->vo_cfg_rc = sup > 0 ? ((vo_t)s->fn_vo_cfg)((int32_t)handle, 15, 0, 0, 0) : -112;
     }
+#endif
     /* install the second-allocator hook (13.00): the 6.2 GiB call goes through a different import
      * (0x800299610) than libkernel's AllocateDirectMemory. Patch its GOT slot here, at registration,
      * on the game's main thread - where direct-memory queries/allocations actually work. */
@@ -108,12 +121,24 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
         uint64_t n = s->nbuf > 6 ? 6 : s->nbuf;
         for (uint64_t i = 0; i < n; i++) {
             int64_t phys = 0;
-            s->alloc_rc[i] = ((alloc_t)s->fn_alloc)(0, 0x380000000LL, s->buf_bytes, 0x20000, 12, &phys);
+#ifdef REG_ANY
+            const uint64_t bytes = s->dcc == 1 ? s->dcc_alloc : s->buf_bytes;
+#else
+            const uint64_t bytes = s->buf_bytes;
+#endif
+            s->alloc_rc[i] = ((alloc_t)s->fn_alloc)(0, 0x380000000LL, bytes, 0x20000, 12, &phys);
             s->buf_phys[i] = (uint64_t)phys;
             if (s->alloc_rc[i] == 0) {
                 void *v = 0;
-                s->map_rc[i] = ((map_t)s->fn_map)(&v, s->buf_bytes, 0x33, 0, phys, 0x20000);
+                s->map_rc[i] = ((map_t)s->fn_map)(&v, bytes, 0x33, 0, phys, 0x20000);
                 s->buf_virt[i] = (uint64_t)(uintptr_t)v;
+#ifdef REG_ANY
+                if (s->dcc == 1 && s->map_rc[i] == 0 && v) { /* every block uncompressed */
+                    volatile uint64_t *m = (volatile uint64_t *)((uint8_t *)v + s->dcc_meta_off);
+                    for (uint64_t k = 0; k < s->dcc_meta_len / 8; k++)
+                        m[k] = ~UINT64_C(0);
+                }
+#endif
             }
             /* a buffer we could not get (too little free memory on this console / firmware): stop taking memory and
              * append none, so the game's own registration goes through unchanged and frame generation stays off */
@@ -147,6 +172,59 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
     struct vbuf {
         uint64_t data, meta, r0, r1;
     };
+#ifdef REG_ANY
+    /* DCC games register the same two buffers in several sets (Ghost of Yotei: sets 0, 1, 2 at 0, 2, 4, then set 1
+     * again with 10-bit): appended to one, ours would take indices another set uses. Ours go in a set of their own at
+     * the top of the index range, registered again (its old registration dropped) with the attribute of each later
+     * registration of the game's, so they always carry the format the game registered last. */
+    if (s->dcc == 1) {
+        typedef int32_t (*unreg_t)(int32_t, int32_t);
+        const int32_t grc = ((reg_fn)s->orig_register)((int32_t)handle, (int32_t)set_index, (int32_t)start_index,
+                                                       (void *)(uintptr_t)buffers, (int32_t)count,
+                                                       (void *)(uintptr_t)attr, (int32_t)a7, (void *)(uintptr_t)a8);
+        if (grc == 0 && buffers && count >= 2) {
+            const volatile uint64_t *rb = (const volatile uint64_t *)(uintptr_t)buffers;
+            s->game_bufs[0] = rb[0];
+            s->game_bufs[1] = rb[4];
+        }
+        if (!s->expanded)
+            s->game_rc = grc;
+        if (grc == 0 && s->want_expand && s->alloc_done && attr && (!s->expanded || s->fn_vo_unreg)) {
+            const uint64_t n = s->nbuf > 6 ? 6 : s->nbuf;
+            struct vbuf ext[6];
+            for (uint64_t i = 0; i < n; i++) {
+                ext[i].data = s->buf_virt[i];
+                ext[i].meta = s->buf_virt[i] + s->dcc_meta_off;
+                ext[i].r0 = 0;
+                ext[i].r1 = 0;
+            }
+            if (s->expanded)
+                s->vo_unreg_rc = ((unreg_t)s->fn_vo_unreg)((int32_t)handle, REG_ANY_OWN_SET);
+            const int32_t rc = ((reg_fn)s->orig_register)((int32_t)handle, REG_ANY_OWN_SET, (int32_t)(16 - n), ext,
+                                                          (int32_t)n, (void *)(uintptr_t)attr, (int32_t)a7,
+                                                          (void *)(uintptr_t)a8);
+            if (s->expand_count++ == 0)
+                s->expand_first_rc = rc;
+            s->expand_rc = rc;
+            if (rc == 0) {
+                const volatile uint64_t *ap = (const volatile uint64_t *)(uintptr_t)attr;
+                for (int i = 0; i < 8; i++)
+                    s->attr1[i] = ap[i];
+                s->our_start = 16 - n;
+                s->final_count = n;
+                s->expanded = 1;
+                s->first_handle = handle;
+                s->first_set = REG_ANY_OWN_SET;
+                s->first_start = 16 - n;
+                s->game_rc = 0;
+            } else {
+                s->expanded = 0;
+                s->fallback = 1;
+            }
+        }
+        return (uint64_t)(int64_t)grc;
+    }
+#endif
 
     const int same_as_first = s->expanded && (uint64_t)handle == s->first_handle &&
                               (uint64_t)set_index == s->first_set && (uint64_t)start_index == s->first_start;
@@ -176,7 +254,11 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
                 ext[gc + i].data = s->buf_virt[i];
             } else {
                 ext[gc + i].data = s->buf_virt[i];
+#ifdef REG_ANY
+                ext[gc + i].meta = s->dcc == 1 ? s->buf_virt[i] + s->dcc_meta_off : 0;
+#else
                 ext[gc + i].meta = 0;
+#endif
                 ext[gc + i].r0 = 0;
                 ext[gc + i].r1 = 0;
             }
@@ -218,6 +300,7 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
     return (uint64_t)(int64_t)game_rc;
 }
 
+#ifndef REG_ANY
 /* ---- second direct-memory allocator (13.00's 6.2 GiB call), hooked at registration ----
  * Runs on whatever thread calls it - the game's startup/main thread - where the availability probe
  * is valid. Forwards to the resolved implementation (stored by m2inj) and logs the request, the rc,
@@ -292,3 +375,5 @@ hook2(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
     }
     return (uint64_t)(int64_t)rc;
 }
+
+#endif /* !REG_ANY */

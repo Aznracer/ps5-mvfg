@@ -166,7 +166,11 @@ struct reg_shared {
         uint64_t rec[8];
     } calls[4];
     uint64_t ncalls;
-    uint64_t dcc;       /* any game: the game's display buffers carry a metadata plane (compressed): ours are not added */
+    uint64_t dcc;       /* any game: 1 = the game's display buffers carry a metadata plane (DCC); ours mirror its layout */
+    uint64_t dcc_meta_off, dcc_meta_len, dcc_alloc;
+    uint64_t fn_vo_unreg; /* sceVideoOutUnregisterBuffers: our own set registered again with the game's latest format */
+    int64_t vo_unreg_rc;
+#define REG_ANY_OWN_SET 3 /* the metadata's offset in a buffer, its length, our allocation */
     struct h2_ent {
         uint64_t size, start, end, phys;
         int32_t type;
