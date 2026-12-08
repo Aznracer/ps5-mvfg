@@ -276,6 +276,7 @@ int main(void) {
             nap(1);
         }
         if (game <= 0) {
+            check_stop(); /* a newer launcher stopped it: this one exits without counting it */
             logf_("cycle %u: the loader stopped before a game started (see /data/ps5-fg/logs/anyfg.txt)\n", cycle);
             if (++quick == 3)
                 notify("Frame generation for any game: the loader keeps stopping.\nSee /data/ps5-fg/logs/anyfg.txt");

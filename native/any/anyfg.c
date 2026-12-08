@@ -474,7 +474,8 @@ struct any_profile {
 };
 static const struct any_profile PROFILES[] = {
     {"PPSA32236", "Tokyo Xtreme Racer", NULL, NULL, 0},
-    {"PPSA01603", "Hogwarts Legacy", NULL, "any-60hz", 0}, /* swings between 30 and 60: a steady 30 -> 60 */
+    {"PPSA01603", "Hogwarts Legacy", NULL, "any-60hz", 60}, /* swings between 30 and 60: a steady 30 -> 60; at 25 s it
+                                                             * closed in module_start (mprotect -1), at 60 s it ran */
     {"PPSA26344", "Ghost of Yotei",
      "it plans all of its memory (13792 of 13794 MiB): any memory taken for frame generation, or its largest pool "
      "made smaller, ends the game",

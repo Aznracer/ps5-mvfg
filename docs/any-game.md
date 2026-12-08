@@ -7,7 +7,7 @@ in-game module into it. It is a work in progress: tested on a PS5 Pro, firmware 
 | Game | Title ID | State |
 |---|---|---|
 | Tokyo Xtreme Racer | PPSA32236 | Works: 40 → 120 and 60 → 120, HDR, 120 Hz, the stats overlay |
-| Hogwarts Legacy | PPSA01603 | Works with **anti-lag off** for it; **30 → 60** by default (the game swings between 30 and 60). Now and then it closes while frame generation starts: the next start is a safe one. Ghost fix experimental |
+| Hogwarts Legacy | PPSA01603 | Works with **anti-lag off** for it; **30 → 60** by default (the game swings between 30 and 60). Frame generation loads 60 s after its display starts (earlier, it closed now and then). Ghost fix experimental |
 | Ghost of Yōtei | PPSA26344 | Refused: it plans all of its memory (13792 of 13794 MiB), so frame generation cannot fit |
 
 Only **LSFG** works outside GTA VI. MOTION and FSR3 need the game's motion vectors and depth, which are only read
