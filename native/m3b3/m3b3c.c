@@ -582,7 +582,18 @@ dyn_done:
         /* (review) by hand when the reading is wrong: /data/ps5-fg/switches/nopool = a base PS5's (none), /data/ps5-fg/switches/pool =
          * a Pro's - a reading below 8 GiB is not trusted and keeps the pool, which a base PS5 has no room for */
         struct stat pst;
-        const int force_off = stat("/data/ps5-fg/switches/nopool", &pst) == 0, force_on = !force_off && stat("/data/ps5-fg/switches/pool", &pst) == 0;
+        int force_off = stat("/data/ps5-fg/switches/nopool", &pst) == 0;
+#ifdef ANY_GAME
+        /* any game: per game (/data/ps5-fg/switches/nopool-<title ID>) - LSFG's memory mapped as it is needed instead
+         * of 1.25 GiB at once, for a game that runs short (GTA VI's own setting is left alone) */
+        {
+            char np[80];
+            snprintf(np, sizeof(np), "/data/ps5-fg/switches/nopool-%s", g_any.title);
+            if (stat(np, &pst) == 0)
+                force_off = 1;
+        }
+#endif
+        const int force_on = !force_off && stat("/data/ps5-fg/switches/pool", &pst) == 0;
         const int trusted = dms >= (INT64_C(8) << 30);
         const int base = force_off || (!force_on && trusted && dms < (INT64_C(13056) << 20));
         if (base)
