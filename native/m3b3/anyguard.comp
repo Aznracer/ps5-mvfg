@@ -22,7 +22,8 @@ layout(push_constant) uniform PC
     float t;     // the generated frame's place between the two real frames (1/2, or 1/3 and 2/3)
     float still; // the real frames count as the same below this difference (0..1 per channel), the area around too
     float bad;   // and the generated pixel as invented when this far from them
-    uint debug;  // 1: tint what is replaced
+    uint debug;  // 1: tint what is replaced; 2: a picture of the test (ghostfix-view): how far apart the real frames
+                 // are (grey, x8), red: a cross-fade candidate the search kept as LSFG's, cyan: replaced, magenta: still
     float move;  // cross-fade test: the real frames differ by more than this
     float fade;  // and the generated pixel is within this share of that difference of their mix
 } pc;
@@ -40,6 +41,9 @@ void main()
     const vec4 p = texelFetch(prevf, q, 0), n = texelFetch(nextf, q, 0), g = texelFetch(genr, q, 0);
     const vec4 m = mix(p, n, pc.t);
     const float dd = d3(p.rgb - n.rgb);
+    const bool view = pc.debug == 2u;
+    if (view)
+        imageStore(genw, q, vec4(vec3(min(dd * 8.0, 1.0)), 1.0));
     if (dd > pc.still)
     {
         /* moving here: LSFG's, unless it cross-faded (a ghost) */
@@ -56,10 +60,16 @@ void main()
                                       k == 2 || k == 4 || k == 6 ? r : k == 3 || k == 5 || k == 7 ? -r : 0);
                 const ivec2 c = clamp(q + o, ivec2(0), hi);
                 if (d3(g.rgb - texelFetch(prevf, c, 0).rgb) < tol || d3(g.rgb - texelFetch(nextf, c, 0).rgb) < tol)
+                {
+                    if (view)
+                        imageStore(genw, q, vec4(1.0, 0.0, 0.0, 1.0));
                     return; /* found a few pixels away: LSFG moved it */
+                }
             }
         vec4 v = pc.t > 0.5 ? n : p;
-        if (pc.debug != 0u)
+        if (view)
+            v = vec4(0.0, 1.0, 1.0, 1.0);
+        else if (pc.debug != 0u)
             v.rgb = mix(v.rgb, vec3(0.0, 1.0, 1.0), 0.6); /* cyan: a cross-fade replaced */
         imageStore(genw, q, v);
         return;
@@ -70,7 +80,9 @@ void main()
     if (max(max(dpn(q + ivec2(4, 0)), dpn(q - ivec2(4, 0))), max(dpn(q + ivec2(0, 4)), dpn(q - ivec2(0, 4)))) > pc.still)
         return;
     vec4 v = m;
-    if (pc.debug != 0u)
+    if (view)
+        v = vec4(1.0, 0.0, 1.0, 1.0);
+    else if (pc.debug != 0u)
         v.rgb = mix(v.rgb, vec3(1.0, 0.0, 1.0), 0.6);
     imageStore(genw, q, v);
 }

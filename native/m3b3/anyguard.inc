@@ -95,12 +95,13 @@ static void anyguard_record(VkCommandBuffer cmd, uint32_t gens, uint32_t target,
 {
     if (!any_game() || !g_backend)
         return;
-    const bool on = sw_on(any_sw("ghostfix")) && !g_any_safe, dbg = sw_on(any_sw("ghostfix-debug")); /* not in a safe start */
-    if (on != g_ag_was_on || dbg != g_ag_was_dbg || !g_ag_on_logged)
+    const bool view = sw_on(any_sw("ghostfix-view")); /* a picture of the test in the generated frames (anyguard.comp) */
+    const bool on = (sw_on(any_sw("ghostfix")) || view) && !g_any_safe, dbg = sw_on(any_sw("ghostfix-debug")); /* not in a safe start */
+    if (on != g_ag_was_on || (dbg || view) != g_ag_was_dbg || !g_ag_on_logged)
     {
-        g_ag_was_on = on, g_ag_was_dbg = dbg, g_ag_on_logged = true;
-        flog(AG_LOG, "live: ghost fix %s%s (%s)\n", on ? "ON" : "off", on && dbg ? ", debug tint ON" : "",
-             any_sw("ghostfix"));
+        g_ag_was_on = on, g_ag_was_dbg = dbg || view, g_ag_on_logged = true;
+        flog(AG_LOG, "live: ghost fix %s%s (%s)\n", on ? "ON" : "off",
+             on && view ? ", the test's picture ON (ghostfix-view)" : on && dbg ? ", debug tint ON" : "", any_sw("ghostfix"));
     }
     if (!on || !generated || gens == 0 || gens > 2 || g_backend->Count() < 2)
         return;
@@ -141,7 +142,7 @@ static void anyguard_record(VkCommandBuffer cmd, uint32_t gens, uint32_t target,
         /* still: the real frames within ~3 % of each other; bad: the generated pixel ~10 % off them (PQ / sRGB values) */
         /* move / fade: real frames ~8 % apart, the generated pixel within a quarter of that of their mix (anyguard.comp) */
         const ag_push pc = {LSFG_W, LSFG_H, gens == 2 ? (g ? 2.0f / 3.0f : 1.0f / 3.0f) : 0.5f, 0.03f, 0.10f,
-                            dbg ? 1u : 0u, 0.08f, 0.25f};
+                            view ? 2u : dbg ? 1u : 0u, 0.08f, 0.25f};
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_ag_playout, 0, 1, &g_ag_set[g], 0, nullptr);
         vkCmdPushConstants(cmd, g_ag_playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDispatch(cmd, (LSFG_W + 7u) / 8u, (LSFG_H + 7u) / 8u, 1);
