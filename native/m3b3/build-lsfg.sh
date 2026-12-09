@@ -54,6 +54,8 @@ echo "=== pie link ==="
 mkdir -p "$O/driver"
 cp "$VK/lib/libps5vk.ps5.a" "$O/driver/libps5vk.ps5.a"
 "$OBJCOPY" --redefine-sym vkGetInstanceProcAddr=ps5vk_driver_vkGetInstanceProcAddr "$O/driver/libps5vk.ps5.a"
+# its sceAgcInit goes through lsfg_test.cpp's ps5fg_sceAgcInit (the result logged; the agcok-<title ID> test switch)
+"$OBJCOPY" --redefine-sym sceAgcInit=ps5fg_sceAgcInit "$O/driver/libps5vk.ps5.a"
 # the prebuilt driver's logs (/data/ps5-*.txt) go to /data/ps5-fg/logs with everything else: its open and
 # fopen become the module's wrappers (lsfg_test.cpp: ps5fg_log_open / ps5fg_log_fopen), which pass other paths through
 cp "$VK/lib/libpsbc_driver.ps5.a" "$O/driver/libpsbc_driver.ps5.a"

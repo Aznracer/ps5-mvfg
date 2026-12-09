@@ -53,6 +53,30 @@ extern "C" FILE *ps5fg_log_fopen(const char *path, const char *how)
     return fopen(ps5fg_log_path(path, buf, sizeof(buf)), how);
 }
 
+/* the driver's sceAgcInit (build-lsfg.sh renames its call to this): its result kept for the log, and for a game whose
+ * own Agc set-up makes ours fail (2026-12-08, Crimson Desert: vkCreateDevice failed) a per-game test switch,
+ * /data/ps5-fg/switches/agcok-<title ID>, goes on as if it had worked */
+extern "C" int32_t sceAgcInit(int32_t);
+static int32_t g_agc_rc = 0, g_agc_arg = -1, g_agc_calls = 0, g_agc_forced = 0;
+static char g_agc_title[16] = {0}; /* set in module_start before the device is made */
+extern "C" int32_t ps5fg_sceAgcInit(int32_t a)
+{
+    const int32_t rc = sceAgcInit(a);
+    g_agc_rc = rc, g_agc_arg = a, g_agc_calls++;
+    if (rc != 0 && g_agc_title[0])
+    {
+        char p[80];
+        struct stat st;
+        snprintf(p, sizeof(p), "/data/ps5-fg/switches/agcok-%s", g_agc_title);
+        if (stat(p, &st) == 0)
+        {
+            g_agc_forced = 1;
+            return 0;
+        }
+    }
+    return rc;
+}
+
 #define LSFG_FOLDER "/data/ps5-lsfg"
 #define LSFG_W 3840u
 #define LSFG_H 2160u
@@ -1851,7 +1875,25 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qi;
     VkDevice device = VK_NULL_HANDLE;
-    if (vkCreateDevice(pd, &dci, nullptr, &device) != VK_SUCCESS)
+    if (g_any_title[0])
+        memcpy(g_agc_title, g_any_title, sizeof(g_agc_title));
+    const VkResult cdr = vkCreateDevice(pd, &dci, nullptr, &device);
+    if (cdr != VK_SUCCESS || g_agc_rc != 0)
+    {
+        int fe = open("/data/ps5-fg/logs/ps5-lsfg-err.txt", O_WRONLY | O_CREAT | O_APPEND, 0777);
+        if (fe >= 0)
+        {
+            char b[200];
+            const int n = snprintf(b, sizeof(b),
+                                   "device: vkCreateDevice %d; the driver's sceAgcInit(%d) -> 0x%08x (%d calls)%s\n",
+                                   (int)cdr, (int)g_agc_arg, (unsigned)g_agc_rc, (int)g_agc_calls,
+                                   g_agc_forced ? " - taken as success (agcok switch)" : "");
+            if (n > 0)
+                (void)!write(fe, b, (size_t)n);
+            close(fe);
+        }
+    }
+    if (cdr != VK_SUCCESS)
         return 6;
     mark(4);
     if (!Vulkan::LoadVulkanDeviceFunctions(device))
