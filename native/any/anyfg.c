@@ -769,12 +769,10 @@ static int run_game(pid_t pid, const char *title) {
                name);
     }
     profile_apply(title);
-    out("%s launched (pid %d): registration PLT +%#lx GOT +%#lx; our code at +%#lx, data at +%#lx\n", title, (int)pid,
-        (unsigned long)g_any.reg2_plt, (unsigned long)g_any.reg2_got, (unsigned long)g_any.cave_reg,
-        (unsigned long)g_any.data_reg);
-    set_hfr(pid, title);
-    shrink_pool(pid, title);
-    /* the code and data space must still be zero (nothing else of anyone's there) */
+    out("%s launched (pid %d): registration PLT +%#lx GOT +%#lx; our code at +%#lx..+%#lx (%s), data at +%#lx\n", title,
+        (int)pid, (unsigned long)g_any.reg2_plt, (unsigned long)g_any.reg2_got, (unsigned long)g_any.cave_reg,
+        (unsigned long)g_any.cave_end, g_any.resv_code == 0xc00 ? "roomy" : "packed", (unsigned long)g_any.data_reg);
+    /* the code and data space must still be zero (nothing else of anyone's there) - checked before anything is changed */
     {
         uintptr_t base = 0;
         static uint8_t b[0x1000];
@@ -782,22 +780,29 @@ static int run_game(pid_t pid, const char *title) {
         for (int tries = 0; tries < 2000 && !(base = (uintptr_t)kernel_dynlib_mapbase_addr(pid, 0)); tries++)
             sleep_ms(1);
         if (base) {
-            for (int pg = 0; pg < 2; pg++)
-                if (mdbg_copyout(pid, (intptr_t)(base + g_any.cave_reg + pg * 0x1000), b, 0x1000) == 0)
-                    for (int k = 0; k < 0x1000; k++)
-                        busy |= b[k];
+            /* only the bytes our pieces take (cave_reg .. cave_end): 8 KiB from a 16-aligned start reads past the
+             * game's code into what follows it (2026-12-08, PPSA03671: "not empty" with the space free) */
+            for (uintptr_t at = g_any.cave_reg; at < g_any.cave_end; at += 0x1000) {
+                const size_t n = g_any.cave_end - at < 0x1000 ? (size_t)(g_any.cave_end - at) : 0x1000;
+                if (mdbg_copyout(pid, (intptr_t)(base + at), b, n) == 0)
+                    for (size_t k = 0; k < n; k++)
+                        busy |= b[k] ? 1 : 0;
+            }
             for (uintptr_t at = g_any.data_reg; at < g_any.data_end; at += 0x1000) {
                 const size_t n = g_any.data_end - at < 0x1000 ? (size_t)(g_any.data_end - at) : 0x1000;
                 if (mdbg_copyout(pid, (intptr_t)(base + at), b, n) == 0)
                     for (size_t k = 0; k < n; k++)
-                        busy |= b[k];
+                        busy |= b[k] ? 2 : 0;
             }
         }
         if (busy) {
-            out("our code or data space in %s is not empty (another mod?): nothing done\n", title);
+            out("our %s space in %s is not empty (another mod?): nothing done\n",
+                busy == 3 ? "code and data" : busy == 1 ? "code" : "data", title);
             return 1;
         }
     }
+    set_hfr(pid, title);
+    shrink_pool(pid, title);
     fails_write(title, fails + 1); /* counted as a failed start until frame generation runs (HEALTHY_GEN) */
     (void)install_resv(pid);
     install_cfg(pid);
