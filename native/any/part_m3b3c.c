@@ -6,3 +6,4 @@
 int m3b3c_main(void);
 #include "m3b3c.c"
 #undef main
+const unsigned int g_threadblob_len = threadblob_blob_len; /* anyfg.c: the code space it takes */

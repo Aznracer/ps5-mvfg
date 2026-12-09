@@ -6,3 +6,4 @@
 int m2inj_main(void);
 #include "m2inj.c"
 #undef main
+const unsigned int g_reghook_any_len = reghook_blob_len; /* anyfg.c: the code space it takes */

@@ -130,6 +130,7 @@ python3 fg_logs5.py $ps5ip
 | `module_start returned 10` and `OUT_OF_DEVICE_MEMORY` | Not enough memory for LSFG |
 | `game gone`, `last step marker: '7'` | The game closed while frame generation started: try again (the next start is a safe one); if it repeats, turn its anti-lag off |
 | `skipped. It did not start 3 times in a row` | Crash recovery gave up on the game: delete `/data/ps5-fg/games/<title ID>.state` to try again |
+| `not enough free code space` | The hooks go into the zero padding after the game's code (the learner prints `code space: N zero bytes`). 8 KiB is the roomy layout; from v2 a packed one needs about 6.3 KiB. Less than that: the game cannot be hooked this way. No setting changes it, and do not raise `cave_zeros` in the learned file: the hooks would overwrite the game's code |
 | `compressed display buffers (DCC)` | Handled: our buffers mirror the game's metadata, the copy-in decompresses |
 
 ## How it works

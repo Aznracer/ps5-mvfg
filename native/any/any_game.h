@@ -16,6 +16,7 @@ struct any_game {
     uintptr_t cave_zeros, data_end, data_zeros;
     /* chosen by the loader */
     uintptr_t cave_reg, cave_thread;      /* the reghook blob, the module loader's thread blob (0x1000 each) */
+    uintptr_t resv_code, cfg_code, cave_end; /* the two small hooks (from cave_thread), the end of what is used */
     uintptr_t data_reg, data_alloc; uintptr_t resv_off, cfg_off, reg_bytes; int safe; /* crash recovery: a safe start */ int nopool; /* the profile: no flip-hook pool (m3b3c.c) */ uintptr_t dcc_data, dcc_meta;       /* reg_shared, alloc_shared (0x1000 each, the .bss tail) */
 };
 extern struct any_game g_any;

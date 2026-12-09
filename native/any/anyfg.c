@@ -77,6 +77,7 @@ struct any_game g_any;
 int m2inj_main(void);
 extern int m2inj_wait_launch_s;
 int m3b3c_main(void);
+extern const unsigned int g_reghook_any_len, g_threadblob_len; /* part_m2inj.c, part_m3b3c.c */
 #ifndef ANY_WAIT_S
 #define ANY_WAIT_S 25 /* after the registration: the game past its start-up, drawing */
 #define ANY_WAIT_SAFE_S 60 /* a safe start (crash recovery): later, the game well into its own start-up */
@@ -322,7 +323,7 @@ static int install_resv(pid_t pid) {
     r.len = ANY_RESV_BYTES;
     r.rc = -111;
     r.trigger = UINT64_C(0x100000000); /* the game's first request of 4 GiB or more: its "take everything" */
-    const uintptr_t at = base + g_any.data_reg + g_any.resv_off, code = base + g_any.cave_thread + 0xc00;
+    const uintptr_t at = base + g_any.data_reg + g_any.resv_off, code = base + g_any.cave_thread + g_any.resv_code;
     uint8_t blob[512];
     memcpy(blob, resvhook_blob, resvhook_blob_len);
     const uint64_t pv[2] = {at, cur}, ph[2] = {ANY_RESV_DATA_PH, ANY_RESV_ORIG_PH};
@@ -368,7 +369,7 @@ static void install_cfg(pid_t pid) {
     memset(&c, 0, sizeof(c));
     c.magic = 1;
     c.want120 = any_want120();
-    const uintptr_t at = base + g_any.data_reg + g_any.cfg_off, code = base + g_any.cave_thread + 0xd00;
+    const uintptr_t at = base + g_any.data_reg + g_any.cfg_off, code = base + g_any.cave_thread + g_any.cfg_code;
     uint8_t blob[512];
     memcpy(blob, cfghook_blob, cfghook_blob_len);
     const uint64_t pv[2] = {at, cur}, ph[2] = {ANY_CFG_DATA_PH, ANY_CFG_ORIG_PH};
@@ -441,6 +442,16 @@ static int load_game(const char *title, struct any_game *g) {
     if (g->cave_reg + 0x1000 > g->text_end) /* no whole page free: start 64 bytes after the code, 16-aligned */
         g->cave_reg = (zs + 0x40 + 0xf) & ~(uintptr_t)0xf;
     g->cave_thread = g->cave_reg + 0x1000;
+    g->resv_code = 0xc00, g->cfg_code = 0xd00;
+    g->cave_end = g->cave_thread + g->cfg_code + cfghook_blob_len;
+    if (g->cave_end > g->text_end) {
+        /* less room (about 7.5 KiB): packed, each piece 16-aligned right after the one before (about 6.3 KiB) */
+        g->cave_reg = (zs + 0x40 + 0xf) & ~(uintptr_t)0xf;
+        g->cave_thread = g->cave_reg + ((g_reghook_any_len + 0xf) & ~0xfu);
+        g->resv_code = (g_threadblob_len + 0xf) & ~0xfu;
+        g->cfg_code = g->resv_code + ((resvhook_blob_len + 0xf) & ~0xfu);
+        g->cave_end = g->cave_thread + g->cfg_code + cfghook_blob_len;
+    }
     g->data_reg = (g->data_end - 0x3000) & ~(uintptr_t)0xfff; /* reg_shared: 2 pages, alloc_shared: 1 */
     g->resv_off = 0x1800, g->cfg_off = 0x1900;
     uintptr_t alloc_off = 0x2000;
@@ -571,8 +582,8 @@ static const char *check_game(const struct any_game *g) {
         return "its display registration (sceVideoOutRegisterBuffers2) was not learned";
     if (!g->text_end || !g->image_end)
         return "its memory layout was not learned";
-    if (g->cave_thread + 0x1000 > g->text_end)
-        return "not enough free code space at the end of its code (8 KiB needed)";
+    if (g->cave_end > g->text_end)
+        return "not enough free code space at the end of its code (about 6.3 KiB needed, packed)";
     if (g->data_reg < g->data_end - g->data_zeros + 0x100)
         return "not enough free data space at the end of its memory (3 KiB needed)";
     return NULL;
