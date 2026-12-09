@@ -492,6 +492,10 @@ static const struct any_profile PROFILES[] = {
      "it plans all of its memory (13792 of 13794 MiB): any memory taken for frame generation, or its largest pool "
      "made smaller, ends the game",
      NULL, 0, 0},
+    {"PPSA03671", "Marvel's Wolverine",
+     "it plans its memory: 128 MiB taken at its display setup (our 4 buffers, wherever placed, even unregistered) "
+     "ends it within seconds, and frame generation needs far more",
+     NULL, 0, 0},
 };
 static const struct any_profile *profile_of(const char *title) {
     for (size_t i = 0; i < sizeof(PROFILES) / sizeof(PROFILES[0]); i++)

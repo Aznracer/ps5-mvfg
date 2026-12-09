@@ -9,6 +9,7 @@ in-game module into it. It is a work in progress: tested on a PS5 Pro, firmware 
 | Tokyo Xtreme Racer | PPSA32236 | Works: 40 → 120 and 60 → 120, HDR, 120 Hz, the stats overlay |
 | Hogwarts Legacy | PPSA01603 | Works with **anti-lag off** for it; **30 → 60** by default (the game swings between 30 and 60). Frame generation loads 60 s after its display starts (earlier, it closed now and then), without the 1.25 GiB pool (its own menu closed the game). Ghosting in fast camera turns: at 30 real fps LSFG cannot follow the motion and blends the frames - the ghost fix, `flow100` and LSFG's quality shaders did not change that |
 | Ghost of Yōtei | PPSA26344 | Refused: it plans all of its memory (13792 of 13794 MiB), so frame generation cannot fit |
+| Marvel's Wolverine | PPSA03671 | Refused: it closes within seconds when 128 MiB is taken at its display setup (tested: in its own set, at the top of memory, even unregistered; with nothing of ours it runs) |
 
 Only **LSFG** works outside GTA VI. MOTION and FSR3 need the game's motion vectors and depth, which are only read
 from GTA VI. In other games the menu shows only the rows that work there.
@@ -107,6 +108,10 @@ python3 fg_switch.py $ps5ip show <name>
 | `ghostfix-debug-<title ID>` | Tints what the ghost fix replaces (live): magenta where the real frames agree, cyan a blend at a moving edge |
 | `ghostfix-view-<title ID>` | Shows the ghost fix's test in the generated frames instead of the game (diagnostic) |
 | `nopool-<title ID>` | No 1.25 GiB pool for frame generation: LSFG's memory mapped as it is needed. For a game that runs short of memory (on for Hogwarts Legacy by its profile) |
+| `ownset-<title ID>` | Our display buffers in a display set of their own (for a game that registers more sets later) |
+| `top-<title ID>` | Our display buffers at the top of memory |
+| `noreg-<title ID>`, `alloconly-<title ID>` | Diagnostics, no frame generation: the hooks in but nothing of ours / our buffers taken but not registered - tells a memory problem from a display one |
+| `reset-<title ID>` | Sets the failed-start count back to 0 at the next launch (the switch removes itself) |
 | `antilag-<title ID>` | Anti-lag for that game (the menu's row) |
 | `any-off-<title ID>`, `any-40-<title ID>`, `any-gens1-<title ID>`, `any-60hz-<title ID>` | The Mode row: off, 40-120, 60-120, 30-60; none of them: AUTO |
 | `rcas-low/-med/-high-<title ID>`, `color-subtle/-vivid/-cinema-<title ID>` | Sharpness and Color & contrast for that game |
