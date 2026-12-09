@@ -752,6 +752,21 @@ static int run_game(pid_t pid, const char *title) {
         return 1;
     }
     {
+        /* the switches this game has, as the loader sees them at its launch (a switch set too late shows up missing) */
+        char seen[512];
+        size_t n = 0;
+        seen[0] = 0;
+        DIR *d = opendir("/data/ps5-fg/switches");
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d)) != NULL)
+                if (strstr(e->d_name, title) && n + strlen(e->d_name) + 2 < sizeof(seen))
+                    n += (size_t)snprintf(seen + n, sizeof(seen) - n, "%s%s", n ? " " : "", e->d_name);
+            closedir(d);
+        }
+        out("%s: its switches now: %s\n", title, n ? seen : "none");
+    }
+    {
         /* reset-<title ID>: the failed-start count back to 0 (the switch is removed) */
         char rs[96];
         snprintf(rs, sizeof(rs), "/data/ps5-fg/switches/reset-%s", title);
@@ -859,8 +874,10 @@ static int run_game(pid_t pid, const char *title) {
     report_cfg(pid);
     out("anyfg: done (module %d: %s). Report: %s; the module's own logs: /data/ps5-fg/logs/ps5-worker.txt\n", m,
         m == 0 ? "loaded" : "NOT loaded", LOG_PATH);
-    if (m != 0)
+    if (m != 0) {
+        notify("Frame generation could not start in %s (step %d) - the game runs without it", game_name(title), m);
         return m;
+    }
     /* stay while the game runs: CPU / GPU temperature, CPU use, GPU clock, fan and power for the stats overlay */
     out("stats overlay: this payload stays and reads the sensors until the game closes (this connection ends now)\n");
     quiet_stdio();

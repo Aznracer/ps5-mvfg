@@ -50,25 +50,35 @@ def is_set():
 ODD = None
 
 
+# the manager's text check cannot tell whether an extension-less file exists ("text_type_not_editable" either way), so
+# the answers of create and delete are what is reported; the loader's log (anyfg.txt) lists a game's switches at its
+# launch: "<title ID>: its switches now: ..."
 if args[1] == "on":
-    # always asked to create: the manager's text check cannot tell an extension-less file that exists from one that
-    # does not (it answered "text_type_not_editable" for a switch the game never saw); "exists" is fine
-    if True:
-        code, d = call("/api/text/create", {"path": DIR, "name": args[2]})
-        print("the file manager answered: %s %s" % (code, d))
-        if code != 200 or not d.get("ok", True):
-            print("create failed: %s" % d)
-        elif d.get("version"):
+    code, d = call("/api/text/create", {"path": DIR, "name": args[2]})
+    if code == 200 and d.get("ok", True):
+        if d.get("version"):
             call("/api/text/save", {"path": PATH, "version": d["version"]}, b"on\n", "text/plain; charset=utf-8")
+        print("%s: ON (created)" % args[2])
+    elif "exist" in json.dumps(d).lower():
+        print("%s: ON (it was there already)" % args[2])
+    else:
+        print("%s: create failed - the file manager said %s %s" % (args[2], code, d))
 elif args[1] == "off":
     code, d = call("/api/delete", None, urllib.parse.urlencode({"paths": PATH}).encode(), "application/x-www-form-urlencoded")
     if not d.get("ok", False):
-        print("delete failed: %s" % d)
-# the manager works in the background (a delete answers with a task id): wait up to 5 s for the change to show
-want = {"on": True, "off": False}.get(args[1])
-for _ in range(25):
-    if want is None or is_set() == want:
-        break
-    time.sleep(0.2)
-state = is_set()
-print("%s: %s%s" % (args[2], "ON" if state else "off", " (the file manager said: %s)" % ODD if state and ODD else ""))
+        print("%s: delete failed - the file manager said %s %s" % (args[2], code, d))
+    else:
+        for _ in range(25):  # a delete runs in the background: confirmed once the manager says "not found"
+            if not is_set():
+                print("%s: off" % args[2])
+                break
+            time.sleep(0.2)
+        else:
+            print("%s: off (delete accepted; the file manager cannot confirm a name without an extension)" % args[2])
+else:
+    state = is_set()
+    if state and ODD and "not_editable" in ODD:
+        print("%s: cannot tell (the file manager answers the same for a name without an extension that is there and "
+              "one that is not); the next launch's anyfg.txt lists the game's switches" % args[2])
+    else:
+        print("%s: %s" % (args[2], "ON" if state else "off"))

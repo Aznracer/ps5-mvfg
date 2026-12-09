@@ -63,12 +63,12 @@ extern "C" int32_t ps5fg_sceAgcInit(int32_t a)
 {
     const int32_t rc = sceAgcInit(a);
     g_agc_rc = rc, g_agc_arg = a, g_agc_calls++;
-    if (rc != 0 && g_agc_title[0])
+    if (rc != 0)
     {
         char p[80];
         struct stat st;
-        snprintf(p, sizeof(p), "/data/ps5-fg/switches/agcok-%s", g_agc_title);
-        if (stat(p, &st) == 0)
+        snprintf(p, sizeof(p), "/data/ps5-fg/switches/agcok-%s", g_agc_title[0] ? g_agc_title : "any");
+        if (stat(p, &st) == 0 || stat("/data/ps5-fg/switches/agcok", &st) == 0)
         {
             g_agc_forced = 1;
             return 0;
@@ -1885,8 +1885,9 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
         {
             char b[200];
             const int n = snprintf(b, sizeof(b),
-                                   "device: vkCreateDevice %d; the driver's sceAgcInit(%d) -> 0x%08x (%d calls)%s\n",
+                                   "device: vkCreateDevice %d; the driver's sceAgcInit(%d) -> 0x%08x (%d calls, title %s)%s\n",
                                    (int)cdr, (int)g_agc_arg, (unsigned)g_agc_rc, (int)g_agc_calls,
+                                   g_agc_title[0] ? g_agc_title : "unknown",
                                    g_agc_forced ? " - taken as success (agcok switch)" : "");
             if (n > 0)
                 (void)!write(fe, b, (size_t)n);
