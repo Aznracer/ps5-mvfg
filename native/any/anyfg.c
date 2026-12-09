@@ -747,6 +747,17 @@ static int run_game(pid_t pid, const char *title) {
             notify("Frame generation: %s cannot be used.\n%s.", name, why);
         return 1;
     }
+    {
+        /* reset-<title ID>: the failed-start count back to 0 (the switch is removed) */
+        char rs[96];
+        snprintf(rs, sizeof(rs), "/data/ps5-fg/switches/reset-%s", title);
+        if (access(rs, F_OK) == 0) {
+            fails_write(title, 0);
+            (void)rmdir(rs);
+            (void)unlink(rs);
+            out("%s: failed starts reset (reset-%s)\n", title, title);
+        }
+    }
     const int fails = fails_read(title);
     if (fails >= ANY_MAX_FAILS) {
         out("%s: frame generation did not start %d times in a row - left alone (delete /data/ps5-fg/games/%s.state "

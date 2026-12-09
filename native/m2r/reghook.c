@@ -115,7 +115,7 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
     }
 
 #ifdef REG_ANY
-    if (s->any_noreg == 2) /* diagnostic: nothing of ours at all */
+    if ((s->any_noreg & 3) == 2) /* diagnostic (noreg-<title ID>): nothing of ours at all */
         s->want_expand = 0;
 #endif
     if (s->want_expand && !s->alloc_done && s->fn_alloc && s->fn_map) {
@@ -127,7 +127,7 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
         /* DCC games (Ghost of Yotei): ours at the top of direct memory, not in the middle of the free run the game
          * takes its large blocks from later (with ours at the bottom of it the game ended within seconds) */
         int64_t from = 0;
-        if (s->dcc == 1 && s->fn_dms) {
+        if ((s->dcc == 1 || (s->any_noreg & 8)) && s->fn_dms) { /* & 8: top-<title ID> (Marvel's Wolverine) */
             const int64_t dms = ((int64_t (*)(void))s->fn_dms)();
             from = (dms - (int64_t)(n * bytes) - 0x400000) & ~INT64_C(0x1fffff);
             if (from < 0)
@@ -162,7 +162,7 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
             /* a buffer we could not get (too little free memory on this console / firmware): stop taking memory and
              * append none, so the game's own registration goes through unchanged and frame generation stays off */
 #ifdef REG_ANY
-            if (s->any_noreg == 1)
+            if ((s->any_noreg & 3) == 1)
                 s->want_expand = 0;
 #endif
             if (s->alloc_rc[i] != 0 || s->map_rc[i] != 0 || !s->buf_virt[i]) {
@@ -200,9 +200,9 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
      * again with 10-bit): appended to one, ours would take indices another set uses. Ours go in a set of their own at
      * the top of the index range, registered again (its old registration dropped) with the attribute of each later
      * registration of the game's, so they always carry the format the game registered last. */
-    /* any_noreg 3 (ownset-<title ID>): a game that registers more sets after its first (Marvel's Wolverine closed 4 s
+    /* any_noreg & 4 (ownset-<title ID>): a game that registers more sets after its first (Marvel's Wolverine closed 4 s
      * after ours were appended to set 0): the same set of our own, without a metadata plane */
-    if (s->dcc == 1 || s->any_noreg == 3) {
+    if (s->dcc == 1 || (s->any_noreg & 4)) {
         typedef int32_t (*unreg_t)(int32_t, int32_t);
         const int32_t grc = ((reg_fn)s->orig_register)((int32_t)handle, (int32_t)set_index, (int32_t)start_index,
                                                        (void *)(uintptr_t)buffers, (int32_t)count,

@@ -413,8 +413,21 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
         struct stat ost;
         snprintf(osp, sizeof(osp), "/data/ps5-fg/switches/ownset-%s", g_any.title);
         if (g_any.ownset || stat(osp, &ost) == 0) {
-            s.any_noreg = 3;
+            s.any_noreg |= 4;
             out("our buffers: a set of their own (set %d at the top of the index range)\n", REG_ANY_OWN_SET);
+        }
+        /* top-<title ID>: ours at the top of direct memory, out of the free run the game takes its big blocks from */
+        snprintf(osp, sizeof(osp), "/data/ps5-fg/switches/top-%s", g_any.title);
+        if (stat(osp, &ost) == 0) {
+            s.any_noreg |= 8;
+            out("our buffers: at the top of direct memory (top-%s)\n", g_any.title);
+        }
+        /* noreg-<title ID> (diagnostic): the hooks in, nothing of ours registered - does the game run hooked at all? */
+        snprintf(osp, sizeof(osp), "/data/ps5-fg/switches/noreg-%s", g_any.title);
+        if (stat(osp, &ost) == 0) {
+            s.any_noreg = (s.any_noreg & ~UINT64_C(3)) | 2;
+            out("diagnostic: nothing of ours registered (noreg-%s) - the game should run as normal, without frame "
+                "generation\n", g_any.title);
         }
     }
     s.resv_at = g_any.resv_at; /* the reservation the any loader's allocator hook took: given back at registration */
@@ -611,7 +624,7 @@ int main(void) {
         return 1;
     }
 #ifdef ANY_GAME
-    if (s.any_noreg == 3 && !s.dcc) {
+    if ((s.any_noreg & 4) && !s.dcc) {
         out("our buffers in a set of their own (ownset): set %d at %lu, re-registered %lu times; unregister rc %ld\n",
             REG_ANY_OWN_SET, (unsigned long)s.our_start, (unsigned long)s.expand_count, (long)s.vo_unreg_rc);
         for (uint64_t c = 0; c < s.ncalls && c < 4; c++)
