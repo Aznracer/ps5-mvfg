@@ -496,6 +496,11 @@ static const struct any_profile PROFILES[] = {
      "it plans its memory: 128 MiB taken at its display setup (our 4 buffers, wherever placed, even unregistered) "
      "ends it within seconds, and frame generation needs far more",
      NULL, 0, 0},
+    {"PPSA25286", "Crimson Desert",
+     "its flip command buffer has room for about 4000 words and frame generation's GPU block needs about 6800 "
+     "(it would run held at 30 with no generated frames); it also sets up the graphics library its own way "
+     "(our sceAgcInit: 0x8a6c0004)",
+     NULL, 0, 0},
 };
 static const struct any_profile *profile_of(const char *title) {
     for (size_t i = 0; i < sizeof(PROFILES) / sizeof(PROFILES[0]); i++)

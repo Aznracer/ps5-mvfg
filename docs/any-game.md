@@ -10,6 +10,7 @@ in-game module into it. It is a work in progress: tested on a PS5 Pro, firmware 
 | Hogwarts Legacy | PPSA01603 | Works with **anti-lag off** for it; **30 → 60** by default (the game swings between 30 and 60). Frame generation loads 60 s after its display starts (earlier, it closed now and then), without the 1.25 GiB pool (its own menu closed the game). Ghosting in fast camera turns: at 30 real fps LSFG cannot follow the motion and blends the frames - the ghost fix, `flow100` and LSFG's quality shaders did not change that |
 | Ghost of Yōtei | PPSA26344 | Refused: it plans all of its memory (13792 of 13794 MiB), so frame generation cannot fit |
 | Marvel's Wolverine | PPSA03671 | Refused: it closes within seconds when 128 MiB is taken at its display setup (tested: in its own set, at the top of memory, even unregistered; with nothing of ours it runs) |
+| Crimson Desert | PPSA25286 | Refused for now: frame generation loads (with `agcok`), but the game's flip command buffer has room for ~4000 words and LSFG's block is ~6800, so nothing is generated. Needs a way to run the block outside the game's command buffer |
 
 Only **LSFG** works outside GTA VI. MOTION and FSR3 need the game's motion vectors and depth, which are only read
 from GTA VI. In other games the menu shows only the rows that work there.
@@ -112,6 +113,7 @@ python3 fg_switch.py $ps5ip show <name>
 | `top-<title ID>` | Our display buffers at the top of memory |
 | `noreg-<title ID>`, `alloconly-<title ID>` | Diagnostics, no frame generation: the hooks in but nothing of ours / our buffers taken but not registered - tells a memory problem from a display one |
 | `reset-<title ID>` | Sets the failed-start count back to 0 at the next launch (the switch removes itself) |
+| `agcok-<title ID>` | Test: the frame generation driver goes on when the graphics library's set-up (`sceAgcInit`) returns an error because the game set it up its own way (Crimson Desert: `0x8a6c0004`) |
 | `antilag-<title ID>` | Anti-lag for that game (the menu's row) |
 | `any-off-<title ID>`, `any-40-<title ID>`, `any-gens1-<title ID>`, `any-60hz-<title ID>` | The Mode row: off, 40-120, 60-120, 30-60; none of them: AUTO |
 | `rcas-low/-med/-high-<title ID>`, `color-subtle/-vivid/-cinema-<title ID>` | Sharpness and Color & contrast for that game |
