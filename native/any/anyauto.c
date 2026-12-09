@@ -237,6 +237,17 @@ int main(void) {
     printf("ps5-fg-anyauto: resident. Start any game (GTA VI has its own launcher): a new one is learned while you play,\n"
            "a learned one gets frame generation. Log: %s\n", LOG_PATH);
     fflush(stdout);
+    {
+        /* let go of the sender's connection: nc returns, and the commands after it in the same paste run (2026-12-08:
+         * nc stayed open, the user pressed ^C, and the switch commands pasted after it were never run) */
+        const int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, 0), dup2(dn, 1), dup2(dn, 2);
+            if (dn > 2)
+                close(dn);
+        }
+    }
+    fflush(stdout);
     notify("Frame generation for any game: on.\nA new game is learned the first time you play it,\nthen frame generation "
            "comes on from its next start.");
     unsigned quick = 0; /* loaders in a row that stopped with no game: something is wrong, slow down */
