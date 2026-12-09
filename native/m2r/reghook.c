@@ -162,7 +162,7 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
             /* a buffer we could not get (too little free memory on this console / firmware): stop taking memory and
              * append none, so the game's own registration goes through unchanged and frame generation stays off */
 #ifdef REG_ANY
-            if (s->any_noreg)
+            if (s->any_noreg == 1)
                 s->want_expand = 0;
 #endif
             if (s->alloc_rc[i] != 0 || s->map_rc[i] != 0 || !s->buf_virt[i]) {
@@ -200,7 +200,9 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
      * again with 10-bit): appended to one, ours would take indices another set uses. Ours go in a set of their own at
      * the top of the index range, registered again (its old registration dropped) with the attribute of each later
      * registration of the game's, so they always carry the format the game registered last. */
-    if (s->dcc == 1) {
+    /* any_noreg 3 (ownset-<title ID>): a game that registers more sets after its first (Marvel's Wolverine closed 4 s
+     * after ours were appended to set 0): the same set of our own, without a metadata plane */
+    if (s->dcc == 1 || s->any_noreg == 3) {
         typedef int32_t (*unreg_t)(int32_t, int32_t);
         const int32_t grc = ((reg_fn)s->orig_register)((int32_t)handle, (int32_t)set_index, (int32_t)start_index,
                                                        (void *)(uintptr_t)buffers, (int32_t)count,
@@ -217,7 +219,7 @@ reg_entry(uint64_t handle, uint64_t set_index, uint64_t start_index, uint64_t bu
             struct vbuf ext[6];
             for (uint64_t i = 0; i < n; i++) {
                 ext[i].data = s->buf_virt[i];
-                ext[i].meta = s->buf_virt[i] + s->dcc_meta_off;
+                ext[i].meta = s->dcc == 1 ? s->buf_virt[i] + s->dcc_meta_off : 0;
                 ext[i].r0 = 0;
                 ext[i].r1 = 0;
             }

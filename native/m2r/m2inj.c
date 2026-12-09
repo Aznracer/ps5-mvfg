@@ -18,6 +18,7 @@
 #include <unistd.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
+#include <sys/stat.h>
 
 #include <ps5/kernel.h>
 #include <ps5/klog.h>
@@ -406,6 +407,16 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
 #ifdef ANY_NOREG
     s.any_noreg = ANY_NOREG;
 #endif
+    {
+        /* ownset-<title ID>: ours in a set of their own (reghook.c), for a game that registers more sets later */
+        char osp[80];
+        struct stat ost;
+        snprintf(osp, sizeof(osp), "/data/ps5-fg/switches/ownset-%s", g_any.title);
+        if (g_any.ownset || stat(osp, &ost) == 0) {
+            s.any_noreg = 3;
+            out("our buffers: a set of their own (set %d at the top of the index range)\n", REG_ANY_OWN_SET);
+        }
+    }
     s.resv_at = g_any.resv_at; /* the reservation the any loader's allocator hook took: given back at registration */
     s.fn_release = lib_sym(pid, kl, 3, "sceKernelReleaseDirectMemory");
     s.resv_release_rc = -111;
@@ -600,6 +611,14 @@ int main(void) {
         return 1;
     }
 #ifdef ANY_GAME
+    if (s.any_noreg == 3 && !s.dcc) {
+        out("our buffers in a set of their own (ownset): set %d at %lu, re-registered %lu times; unregister rc %ld\n",
+            REG_ANY_OWN_SET, (unsigned long)s.our_start, (unsigned long)s.expand_count, (long)s.vo_unreg_rc);
+        for (uint64_t c = 0; c < s.ncalls && c < 4; c++)
+            out("  the game's call %lu: set %lu start %lu count %lu, format %#lx\n", (unsigned long)c,
+                (unsigned long)s.calls[c].set, (unsigned long)s.calls[c].start, (unsigned long)s.calls[c].count,
+                (unsigned long)s.calls[c].attr[4]);
+    }
     if (s.dcc) {
         out("compressed display buffers (DCC): metadata at +%#lx (%lu bytes per buffer); ours mirror it, all uncompressed,\n"
             "in a set of their own (set %d at %lu, re-registered %lu times; unregister rc %ld)\n",
