@@ -422,6 +422,12 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
             s.any_noreg |= 8;
             out("our buffers: at the top of direct memory (top-%s)\n", g_any.title);
         }
+        /* alloconly-<title ID> (diagnostic): our buffers taken, not registered - the memory alone, or the registration? */
+        snprintf(osp, sizeof(osp), "/data/ps5-fg/switches/alloconly-%s", g_any.title);
+        if (stat(osp, &ost) == 0) {
+            s.any_noreg = (s.any_noreg & ~UINT64_C(3)) | 1;
+            out("diagnostic: our buffers taken, not registered (alloconly-%s) - no frame generation\n", g_any.title);
+        }
         /* noreg-<title ID> (diagnostic): the hooks in, nothing of ours registered - does the game run hooked at all? */
         snprintf(osp, sizeof(osp), "/data/ps5-fg/switches/noreg-%s", g_any.title);
         if (stat(osp, &ost) == 0) {
