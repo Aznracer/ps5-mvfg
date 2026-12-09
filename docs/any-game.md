@@ -113,7 +113,7 @@ python3 fg_switch.py $ps5ip show <name>
 | `top-<title ID>` | Our display buffers at the top of memory |
 | `noreg-<title ID>`, `alloconly-<title ID>` | Diagnostics, no frame generation: the hooks in but nothing of ours / our buffers taken but not registered - tells a memory problem from a display one |
 | `reset-<title ID>` | Sets the failed-start count back to 0 at the next launch (the switch removes itself) |
-| `agcok-<title ID>` | Test: the frame generation driver goes on when the graphics library's set-up (`sceAgcInit`) returns an error because the game set it up its own way (Crimson Desert: `0x8a6c0004`) |
+| `agcok-<title ID>` | Test: the frame generation driver goes on when the graphics library's set-up (`sceAgcInit`) returns an error. `0x8a6c0004` (the game set it up its own way, as Crimson Desert does) is carried on past without it; the code is in `ps5-lsfg-err.txt` |
 | `antilag-<title ID>` | Anti-lag for that game (the menu's row) |
 | `any-off-<title ID>`, `any-40-<title ID>`, `any-gens1-<title ID>`, `any-60hz-<title ID>` | The Mode row: off, 40-120, 60-120, 30-60; none of them: AUTO |
 | `rcas-low/-med/-high-<title ID>`, `color-subtle/-vivid/-cinema-<title ID>` | Sharpness and Color & contrast for that game |

@@ -63,6 +63,13 @@ extern "C" int32_t ps5fg_sceAgcInit(int32_t a)
 {
     const int32_t rc = sceAgcInit(a);
     g_agc_rc = rc, g_agc_arg = a, g_agc_calls++;
+    /* 0x8a6c0004: the game set the library up its own way first - it is usable (Crimson Desert: the device, LSFG's
+     * pipelines and the warm-up frames all worked past it), so carried on without a switch */
+    if (rc == (int32_t)0x8a6c0004u)
+    {
+        g_agc_forced = 2;
+        return 0;
+    }
     if (rc != 0)
     {
         char p[80];
@@ -1888,7 +1895,9 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
                                    "device: vkCreateDevice %d; the driver's sceAgcInit(%d) -> 0x%08x (%d calls, title %s)%s\n",
                                    (int)cdr, (int)g_agc_arg, (unsigned)g_agc_rc, (int)g_agc_calls,
                                    g_agc_title[0] ? g_agc_title : "unknown",
-                                   g_agc_forced ? " - taken as success (agcok switch)" : "");
+                                   g_agc_forced == 2   ? " - the game set it up first: carried on"
+                                   : g_agc_forced ? " - taken as success (agcok switch)"
+                                                  : "");
             if (n > 0)
                 (void)!write(fe, b, (size_t)n);
             close(fe);
