@@ -1831,18 +1831,28 @@ static void inline_chain_into(void *cb, const uint32_t *label, uint64_t prev)
         g_layout_checked = true;
         if (c->up != label + 8 || c->bottom > c->up || c->up > c->down)
         {
+            flog("/data/ps5-fg/logs/ps5-worker.txt",
+                 "inline: OFF - the game's command buffer is not laid out as expected (label %p, up %p, bottom %p, "
+                 "down %p)\n", (void *)label, (void *)c->up, (void *)c->bottom, (void *)c->down);
             g_inline_on = false;
             g_inline_bad++;
             __atomic_store_n(&s.state, SLOT_MISSED, __ATOMIC_RELEASE);
             return;
         }
     }
+    uint32_t *const room0 = c->up, *const down0 = c->down;
     uint32_t *const p = sceAgcCbNop(cb, s.words);
     const int64_t delta = p ? (int64_t)(c->up - p) : -1;
     if (g_nop_delta == 0)
         g_nop_delta = delta;
     if (!p || (delta != (int64_t)s.words && delta != (int64_t)s.words + 1))
     {
+        /* 2026-12-08, Crimson Desert: OFF at its first 6793-word block - what the game's buffer did, to fix it */
+        flog("/data/ps5-fg/logs/ps5-worker.txt",
+             "inline: OFF at block %llu - sceAgcCbNop(%u words) gave %p, %lld words before the write pointer (room "
+             "before it: %lld words, up %p -> %p, down %p -> %p)\n",
+             (unsigned long long)prev, (unsigned)s.words, (void *)p, (long long)delta,
+             (long long)(down0 - room0), (void *)room0, (void *)c->up, (void *)down0, (void *)c->down);
         /* not what this code expects of sceAgcCbNop: leave its NOP (harmless) and stop inlining */
         g_inline_on = false;
         g_inline_bad++;

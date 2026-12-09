@@ -882,14 +882,27 @@ static int run_game(pid_t pid, const char *title) {
     out("stats overlay: this payload stays and reads the sensors until the game closes (this connection ends now)\n");
     quiet_stdio();
     sensors_resolve();
-    int logged = 0, healthy = 0;
+    int logged = 0, healthy = 0, told = 0;
+    char offp[96];
+    snprintf(offp, sizeof(offp), "/data/ps5-fg/switches/any-off-%s", title);
     while (kill(pid, 0) == 0 && stopped_state(pid) >= 0) {
         sleep_ms(1000);
-        /* frame generation running properly: the start counts as good (crash recovery) */
-        if (!healthy && (run_generated() >= HEALTHY_GEN || run_flips() >= 3 * HEALTHY_GEN)) {
+        /* frame generation running properly: the start counts as good (crash recovery). Flips alone count only with
+         * Mode OFF: 2026-12-08, Crimson Desert flipped 4200 real frames and made none (its command buffers took no
+         * block), and counted as good */
+        const long gen = run_generated(), flips = run_flips();
+        const int off = access(offp, F_OK) == 0;
+        if (!healthy && (gen >= HEALTHY_GEN || (off && flips >= 3 * HEALTHY_GEN))) {
             healthy = 1;
             fails_write(title, 0);
             out("frame generation running in %s: its start counts as good\n", title);
+        }
+        if (!healthy && !told && !off && flips >= 3 * HEALTHY_GEN && gen == 0) {
+            told = 1;
+            out("%s: %ld real frames and no generated one - frame generation is not working in this game\n", title,
+                flips);
+            notify("Frame generation is not working in %s: no generated frames.\nClose the game; after 3 such starts "
+                   "it is left alone.", game_name(title));
         }
         if (!sensors_wanted()) {
             sensors_reset();
